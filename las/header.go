@@ -35,8 +35,9 @@ const (
 var ErrNotLAS = errors.New("las: not a LAS file")
 
 // Header is the public header block of a LAS file. Counts are the real ones
-// whatever the version: PointCount and PointsByReturn hold the 64-bit fields of
-// LAS 1.4 and the legacy fields before it, which are kept separately.
+// whatever the version. PointCount and PointsByReturn hold the effective counts.
+// LAS 1.4 legacy formats prefer nonzero legacy fields when they disagree with
+// the extended fields, as the specification directs. Legacy fields are kept separately.
 type Header struct {
 	FileSourceID   uint16
 	GlobalEncoding uint16
@@ -171,6 +172,16 @@ func ParseHeader(data []byte) (h *Header, need int, err error) {
 		h.PointCount = le.Uint64(data[247:])
 		for i := range h.PointsByReturn {
 			h.PointsByReturn[i] = le.Uint64(data[255+8*i:])
+		}
+		if h.Format < 6 {
+			if h.LegacyPointCount != 0 {
+				h.PointCount = uint64(h.LegacyPointCount)
+			}
+			for i, n := range h.LegacyPointsByReturn {
+				if n != 0 {
+					h.PointsByReturn[i] = uint64(n)
+				}
+			}
 		}
 	}
 	if int(h.HeaderSize) > natural {
