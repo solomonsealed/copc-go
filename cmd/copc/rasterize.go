@@ -32,6 +32,7 @@ func runRasterize(ctx context.Context, args []string) error {
 	boundsArg := fs.String("bounds", "", "for COPC, the points in minx,miny,maxx,maxy")
 	queryRes := fs.Float64("query-resolution", 0, "for COPC, stop at the level whose spacing is at most this")
 	wkt := fs.String("wkt", "", "the coordinate reference system, for inputs without a WKT record")
+	maxBytes := fs.Int64("max-bytes", grid.DefaultMaxBytes, "the most memory the grid's cells may take, in bytes")
 	message := fs.String("message", "Rasterised by copc-go", "the Icechunk commit's message")
 	fs.Parse(args)
 	if fs.NArg() != 2 {
@@ -76,7 +77,7 @@ func runRasterize(ctx context.Context, args []string) error {
 			crs = r.CRS()
 		}
 	}
-	spec := grid.Spec{Resolution: *resolution, Radius: *radius, Bin: *bin}
+	spec := grid.Spec{Resolution: *resolution, Radius: *radius, Bin: *bin, MaxBytes: *maxBytes}
 	extentFields := las.XYZ
 	if *classes != "" {
 		keep := map[uint8]bool{}
@@ -126,13 +127,13 @@ func runRasterize(ctx context.Context, args []string) error {
 	if *terrain {
 		t, err := grid.NewTerrain(spec, nil)
 		if err != nil {
-			return err
+			return gridError(err)
 		}
 		add, layers = t.Add, t.Layers
 	} else {
 		g, err := grid.New(spec)
 		if err != nil {
-			return err
+			return gridError(err)
 		}
 		add, layers = g.Add, func() []grid.Layer { return g.Finish().Layers() }
 	}
@@ -145,6 +146,15 @@ func runRasterize(ctx context.Context, args []string) error {
 		}
 	}
 	return writeGrid(ctx, output, *message, frame, layers(), crs)
+}
+
+// gridError says how to get past a grid's memory limit. A frame covers every point, so
+// the limit is usually reached by a few far from the rest.
+func gridError(err error) error {
+	if errors.Is(err, grid.ErrTooLarge) {
+		return fmt.Errorf("%w: raise -max-bytes or -resolution, or leave out distant points with -classes or, for COPC, -bounds", err)
+	}
+	return err
 }
 
 // writeGrid writes layers to a Zarr or Icechunk store.
