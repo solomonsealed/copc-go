@@ -543,6 +543,14 @@ def header_answer(path):
     if vmin >= 4 and hsize >= 375:
         a["evlr_start"], a["evlr_count"], a["point_count"] = struct.unpack_from("<QIQ", data, 235)
         a["by_return"] = list(struct.unpack_from("<15Q", data, 255))
+        # LAS 1.4 says to prefer a nonzero legacy field if the extended field
+        # disagrees, for legacy point record formats.
+        if pf & 0x3F < 6:
+            if legacy:
+                a["point_count"] = legacy
+            for i, count in enumerate(by_return):
+                if count:
+                    a["by_return"][i] = count
     try:
         a["vlrs"] = parse_vlr_headers(data, nvlrs, hsize)
         a["laszip"] = laszip_record(data, nvlrs, hsize)

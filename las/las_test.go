@@ -65,6 +65,30 @@ func TestHeaderKeepsUserData(t *testing.T) {
 	}
 }
 
+func TestLAS14CountPrecedence(t *testing.T) {
+	for _, tc := range []struct {
+		format uint8
+		legacy uint32
+		want   uint64
+	}{
+		{1, 10, 10},
+		{5, 10, 10},
+		{3, 0, 20},
+		{6, 10, 20},
+	} {
+		h := testHeader(4, tc.format, 0)
+		h.PointCount, h.PointsByReturn[0] = 20, 20
+		h.LegacyPointCount, h.LegacyPointsByReturn[0] = tc.legacy, tc.legacy
+		got, _, err := ParseHeader(h.Marshal())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.PointCount != tc.want || got.PointsByReturn[0] != tc.want || got.LegacyPointCount != tc.legacy {
+			t.Errorf("format %d legacy %d: counts %d, %d, legacy %d; want %d, %d, %d", tc.format, tc.legacy, got.PointCount, got.PointsByReturn[0], got.LegacyPointCount, tc.want, tc.want, tc.legacy)
+		}
+	}
+}
+
 func TestParseHeaderRefuses(t *testing.T) {
 	good := testHeader(4, 6, 0).Marshal()
 	for name, edit := range map[string]func([]byte){
