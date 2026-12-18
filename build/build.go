@@ -226,6 +226,7 @@ func (b *builder) scan(ctx context.Context) error {
 	}
 	wantRGB, wantNIR := false, false
 	var bounds las.Bounds
+	var pad [3]float64 // how far the bounds grow, in each axis: see cubeOf
 	var firstDims []byte
 	wkt := b.opts.WKT
 	first := true
@@ -280,6 +281,16 @@ func (b *builder) scan(ctx context.Context) error {
 			if box, err = scanBounds(ctx, r); err != nil {
 				return err
 			}
+		} else {
+			// Where a scale is negative, LASzip and laspy put the raw minimum's
+			// coordinate in the header's maximum: order each axis.
+			box.MinX, box.MaxX = min(box.MinX, box.MaxX), max(box.MinX, box.MaxX)
+			box.MinY, box.MaxY = min(box.MinY, box.MaxY), max(box.MinY, box.MaxY)
+			box.MinZ, box.MaxZ = min(box.MinZ, box.MaxZ), max(box.MinZ, box.MaxZ)
+			// A header's bounds may be off by a raw unit of its own scale.
+			for axis := range 3 {
+				pad[axis] = max(pad[axis], math.Abs(h.Scale[axis]))
+			}
 		}
 		if first {
 			bounds, first = box, false
@@ -313,14 +324,19 @@ func (b *builder) scan(ctx context.Context) error {
 	}
 	b.size = las.MinRecordLength(b.format) + b.extra
 
-	center, half := cubeOf(bounds, b.scale)
+	// Negative scales reverse an axis, but the size of a raw unit stays positive.
+	unit := [3]float64{math.Abs(b.scale[0]), math.Abs(b.scale[1]), math.Abs(b.scale[2])}
+	for axis := range 3 {
+		pad[axis] = max(pad[axis], unit[axis])
+	}
+	center, half := cubeOf(bounds, pad)
 	b.side = 2 * half
 	b.lo = [3]float64{center[0] - half, center[1] - half, center[2] - half}
 	b.info = copc.Info{
 		CenterX: center[0], CenterY: center[1], CenterZ: center[2],
 		HalfSize: half, Spacing: b.side / CellsPerAxis,
 	}
-	finest := finestOf(b.scale)
+	finest := min(unit[0], unit[1], unit[2])
 	// Past the level whose cells are smaller than a raw unit, points that share a cell
 	// share coordinates, and no deeper level can tell them apart.
 	b.depth = 0
@@ -332,8 +348,6 @@ func (b *builder) scan(ctx context.Context) error {
 	return nil
 }
 
-func finestOf(scale [3]float64) float64 { return min(scale[0], scale[1], scale[2]) }
-
 func gpsKind(std bool) string {
 	if std {
 		return "adjusted standard GPS time"
@@ -344,12 +358,13 @@ func gpsKind(std bool) string {
 // cubeOf returns the cube for some bounds: anchored at their lowest corner, as in PDAL's
 // files, with half the largest extent. Headers round their bounds differently from
 // points, by up to a raw unit in files from the reference tools, so the bounds grow by
-// one. Readers compute a cube's corners as the centre plus or minus the half-size, and
-// that rounds: this nudges them until the corners hold the bounds, so that a point on
-// the edge isn't outside by the last bit.
-func cubeOf(b las.Bounds, scale [3]float64) (center [3]float64, half float64) {
-	lo := [3]float64{b.MinX - scale[0], b.MinY - scale[1], b.MinZ - scale[2]}
-	hi := [3]float64{b.MaxX + scale[0], b.MaxY + scale[1], b.MaxZ + scale[2]}
+// pad: a raw unit of the output, or of an input whose header gave its bounds if that is
+// larger. Readers compute a cube's corners as the centre plus or minus the half-size,
+// and that rounds: this nudges them until the corners hold the bounds, so that a point
+// on the edge isn't outside by the last bit.
+func cubeOf(b las.Bounds, pad [3]float64) (center [3]float64, half float64) {
+	lo := [3]float64{b.MinX - pad[0], b.MinY - pad[1], b.MinZ - pad[2]}
+	hi := [3]float64{b.MaxX + pad[0], b.MaxY + pad[1], b.MaxZ + pad[2]}
 	side := max(hi[0]-lo[0], hi[1]-lo[1], hi[2]-lo[2])
 	half = side / 2
 	for {

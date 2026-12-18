@@ -22,6 +22,7 @@ open. Plan: "copc-go: pure-Go LAS, LAZ and COPC", in Notion.
 | 2026-10-31 | The cube grows by one raw unit | Headers round bounds differently from points: a 3DEP tile's are 0.0007 off at a scale of 0.01 |
 | 2026-10-31 | COGs go through geotiff-go in `gridcog`, a module of its own, for now | See "COG output" |
 | 2026-12-17 | `gridcog` requires a commit of geotiff-go's main, and CI tests it | geotiff-go is public, under MIT, with no tag: see "COG output" |
+| 2026-12-18 | Writers order each axis's header bounds after scaling, and builds order a header's | With a negative scale, LASzip and laspy store the raw minimum's coordinate as the maximum, an inverted box. Go's header then differs from theirs; no corpus file has a negative scale |
 
 ## The golaz gate
 

@@ -14,7 +14,8 @@ They require that:
 - **decoded points are identical** to lazrs's and LASzip's, field by field, in raw
   integers. Where the two disagree, LASzip decides, as the LAZ specification names it;
 - **written LAZ is byte-identical** to LASzip's for the same points and chunk size, the
-  header and the LASzip record included, and lazrs and PDAL read it the same;
+  header and the LASzip record included, and lazrs and PDAL read it the same. The header's
+  bounds differ where a scale is negative (below);
 - **COPC queries** return the same multiset of points as PDAL's `readers.copc`;
 - **written COPC** passes `copcc --deep` with no errors, PDAL and laspy read every point,
   the multiset of points and every field equal the input's, every point lies in its
@@ -186,6 +187,11 @@ Go handles each of these as LASzip does, or correctly where LASzip is not involv
 says to fill in if they fit, and LASzip and Go do. **python-pdal** breaks `fork` in its
 process: a library's fork handler crashes the child. `corpus.py` runs it in a process of its
 own.
+
+**Negative scales**, which no corpus file has: by their source, LASzip and laspy 2.7 store the
+coordinate of the raw maximum as a header's maximum, so on an axis with a negative scale the
+box is inside out. Go orders each axis after scaling, so its header differs from theirs there,
+and a build orders a header's bounds before using them.
 
 ## What is not checked here
 

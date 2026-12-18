@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -35,7 +36,13 @@ func lasFile(t testing.TB, n int, format uint8, seed uint64, wkt string) []byte 
 		p.ReturnNumber[i], p.NumberOfReturns[i] = 1, 1
 		p.Classification[i] = uint8(rng.IntN(32))
 	}
-	h := &las.Header{VersionMajor: 1, VersionMinor: 4, Format: format, RecordLength: uint16(las.MinRecordLength(format)), Scale: p.Scale, Offset: p.Offset, GlobalEncoding: las.EncodingWKT}
+	return writeLAS(t, p, wkt)
+}
+
+// writeLAS returns a LAS 1.4 file of some points, with their scale and offset.
+func writeLAS(t testing.TB, p *las.Points, wkt string) []byte {
+	t.Helper()
+	h := &las.Header{VersionMajor: 1, VersionMinor: 4, Format: p.Format, RecordLength: uint16(las.MinRecordLength(p.Format)), Scale: p.Scale, Offset: p.Offset, GlobalEncoding: las.EncodingWKT}
 	out := &las.MemoryOutput{}
 	w, err := las.NewWriter(out, h, []las.VLR{{UserID: las.ProjectionUserID, RecordID: las.WKTRecordID, Data: append([]byte(wkt), 0)}}, nil)
 	if err != nil {
@@ -268,51 +275,54 @@ func TestFailureCleansUp(t *testing.T) {
 // A pile of identical points can't be divided: past MaxMemory, that is an error, not a
 // load of all of them into memory.
 func TestIdenticalPoints(t *testing.T) {
-	ctx := context.Background()
-	p := las.NewPoints(6, 0, las.All, 5000)
-	p.Scale = [3]float64{0.01, 0.01, 0.01}
-	h := &las.Header{VersionMajor: 1, VersionMinor: 4, Format: 6, RecordLength: 30, Scale: p.Scale, GlobalEncoding: las.EncodingWKT}
-	var in las.MemoryOutput
-	w, err := las.NewWriter(&in, h, []las.VLR{{UserID: las.ProjectionUserID, RecordID: las.WKTRecordID, Data: []byte("WKT\x00")}}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := w.WritePoints(p); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
-	store := zarr.NewMemoryStore()
-	if err := store.Set(ctx, "same.las", in.Data); err != nil {
-		t.Fatal(err)
-	}
-	opts := build.Options{Inputs: []copc.Input{{Store: store, Key: "same.las"}}, Concurrency: 1}
-	opts.MaxMemory = 1 << 16
-	var small las.MemoryOutput
-	if err := build.Run(ctx, opts, &small); err == nil {
-		t.Error("5000 identical points in 64 KiB were accepted")
-	}
-	opts.MaxMemory = 1 << 20
-	var fine las.MemoryOutput
-	if err := build.Run(ctx, opts, &fine); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.Set(ctx, "same.copc.laz", fine.Data); err != nil {
-		t.Fatal(err)
-	}
-	f, err := copc.Open(ctx, store, "same.copc.laz", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	all, err := f.Query(ctx, copc.Query{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if all.Len() != 5000 {
-		t.Errorf("%d points", all.Len())
-	}
-	if rep, err := f.Validate(ctx, true); err != nil || len(rep.Errors) > 0 {
-		t.Errorf("%v, %+v", err, rep)
+	for _, scale := range []float64{0.01, -0.01} {
+		t.Run(fmt.Sprintf("scale=%v", scale), func(t *testing.T) {
+			ctx := context.Background()
+			p := las.NewPoints(6, 0, las.All, 5000)
+			p.Scale = [3]float64{scale, scale, scale}
+			store := zarr.NewMemoryStore()
+			if err := store.Set(ctx, "same.las", writeLAS(t, p, "WKT")); err != nil {
+				t.Fatal(err)
+			}
+			opts := build.Options{Inputs: []copc.Input{{Store: store, Key: "same.las"}}, Concurrency: 1}
+			opts.MaxMemory = 1 << 16
+			var small las.MemoryOutput
+			if err := build.Run(ctx, opts, &small); err == nil {
+				t.Error("5000 identical points in 64 KiB were accepted")
+			}
+			opts.MaxMemory = 1 << 20
+			var fine las.MemoryOutput
+			if err := build.Run(ctx, opts, &fine); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Set(ctx, "same.copc.laz", fine.Data); err != nil {
+				t.Fatal(err)
+			}
+			f, err := copc.Open(ctx, store, "same.copc.laz", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			all, err := f.Query(ctx, copc.Query{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if all.Len() != 5000 {
+				t.Errorf("%d points", all.Len())
+			}
+			if rep, err := f.Validate(ctx, true); err != nil || len(rep.Errors) > 0 {
+				t.Errorf("%v, %+v", err, rep)
+			}
+			// No level is finer than a raw unit, whatever the scale's sign.
+			spacing := f.Info().Spacing
+			err = f.Walk(ctx, func(e copc.Entry) error {
+				if e.Key.Level > 0 && spacing/math.Pow(2, float64(e.Key.Level-1)) <= math.Abs(scale) {
+					t.Errorf("node %v is below the level of a raw unit", e.Key)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
