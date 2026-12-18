@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"math"
@@ -186,6 +187,51 @@ func TestRasterizeInBatches(t *testing.T) {
 		rasterizeAtOnce(t, c.input, want, c.spec, c.terrain, c.query)
 		sameTree(t, got, want)
 		sameTree(t, want, got)
+	}
+}
+
+// One stray point at the origin beside the rest makes a frame of terabytes, which
+// rasterize refuses before allocating, with the frame's extent and how to get past it
+// in the error (#44).
+func TestRasterizeOutlier(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	// -max-bytes must be enforced before this test tries the outlier's frame: without
+	// it, rasterize would try to allocate terabytes, which Go can't recover from.
+	err := runRasterize(ctx, []string{"-resolution", "5", "-max-bytes", "1000", corpusFile("terrain_pf7.las"), filepath.Join(dir, "small.zarr")})
+	if !errors.Is(err, grid.ErrTooLarge) {
+		t.Fatalf("-max-bytes 1000: %v: not trying terabytes", err)
+	}
+	h := &las.Header{
+		VersionMajor: 1, VersionMinor: 4, Format: 6, RecordLength: uint16(las.MinRecordLength(6)),
+		Scale: [3]float64{0.01, 0.01, 0.01}, GlobalEncoding: las.EncodingWKT,
+	}
+	p := las.NewPoints(6, 0, las.All, 2)
+	p.Scale = h.Scale
+	p.X[1], p.Y[1] = 63700000, 85100000 // (637000, 851000); point 0 is (0, 0)
+	p.Classification[0], p.Classification[1] = 2, 2
+	for i := range 2 {
+		p.ReturnNumber[i], p.NumberOfReturns[i] = 1, 1
+	}
+	in := filepath.Join(dir, "outlier.laz")
+	writeLAZ(t, in, h, nil, p, 0)
+	const where = "grid: over the memory limit: 637001 by 851001 cells of 1 from (0, 0) to (637001, 851001) would take "
+	const hint = ", and the limit is 4.0 GiB: raise -max-bytes or -resolution, or leave out distant points with -classes or, for COPC, -bounds"
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{nil, where + "13.8 TiB" + hint},
+		{[]string{"-terrain"}, where + "15.8 TiB" + hint},
+	} {
+		out := filepath.Join(dir, "out.zarr")
+		err := runRasterize(ctx, append(append([]string{"-resolution", "1"}, c.args...), in, out))
+		if !errors.Is(err, grid.ErrTooLarge) || err.Error() != c.want {
+			t.Errorf("%v: %v, want %s", c.args, err, c.want)
+		}
+		if _, err := os.Stat(out); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("%v: the output: %v", c.args, err)
+		}
 	}
 }
 

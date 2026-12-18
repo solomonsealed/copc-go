@@ -73,7 +73,22 @@ type Spec struct {
 	// Frame fixes the grid's place and size. By default, the grid covers the points
 	// given to Build, starting at their lowest corner.
 	Frame *Frame
+	// MaxBytes limits the memory a grid's cells take: DefaultMaxBytes if 0 or less.
+	// Count takes 4 bytes a cell, and Min, Max and Mean 8 each; Terrain's three models
+	// take 32 between them. A frame found from points covers them all, so one point far
+	// from the rest can ask for terabytes, and Go can't recover from failing to
+	// allocate them. New, Build, Terrain and NewTerrain refuse a larger grid with
+	// ErrTooLarge, before allocating it.
+	MaxBytes int64
 }
+
+// DefaultMaxBytes is the memory a grid's cells take at most unless Spec.MaxBytes says
+// otherwise: 4 GiB, about 150 million cells of every statistic.
+const DefaultMaxBytes int64 = 4 << 30
+
+// ErrTooLarge is the error, wrapped with the grid's frame, for a grid whose cells would
+// take more memory than Spec.MaxBytes allows.
+var ErrTooLarge = errors.New("grid: over the memory limit")
 
 // Frame is where a grid lies. Rows run from north to south.
 type Frame struct {
@@ -124,9 +139,6 @@ func newGrid(spec Spec, f Frame) (*Grid, error) {
 	if f.Width <= 0 || f.Height <= 0 {
 		return nil, fmt.Errorf("grid: %d by %d cells", f.Width, f.Height)
 	}
-	if int64(f.Width)*int64(f.Height) > 1<<40 {
-		return nil, fmt.Errorf("grid: %d by %d cells is too many", f.Width, f.Height)
-	}
 	g := &Grid{Frame: f, spec: spec, radius: spec.Radius, stats: map[Stat]bool{}}
 	if g.radius == 0 {
 		g.radius = spec.Resolution * math.Sqrt2
@@ -138,6 +150,23 @@ func newGrid(spec Spec, f Frame) (*Grid, error) {
 	if len(stats) == 0 {
 		stats = AllStats
 	}
+	perCell := int64(4) // Count
+	var seen [Count + 1]bool
+	for _, s := range stats {
+		if s > Count {
+			return nil, fmt.Errorf("grid: unknown statistic %d", s)
+		}
+		if s != Count && !seen[s] {
+			perCell += 8
+		}
+		seen[s] = true
+	}
+	if err := checkSize(spec, f, perCell, 1); err != nil {
+		return nil, err
+	}
+	if int64(f.Width)*int64(f.Height) > 1<<40 {
+		return nil, fmt.Errorf("grid: %d by %d cells is too many", f.Width, f.Height)
+	}
 	n := f.Width * f.Height
 	g.Count = make([]uint32, n)
 	if !spec.Bin {
@@ -145,6 +174,9 @@ func newGrid(spec Spec, f Frame) (*Grid, error) {
 		g.centerY = centers(f.OriginY, f.Resolution, f.Height)
 	}
 	for _, s := range stats {
+		if g.stats[s] {
+			continue
+		}
 		g.stats[s] = true
 		switch s {
 		case Min:
@@ -153,12 +185,51 @@ func newGrid(spec Spec, f Frame) (*Grid, error) {
 			g.Max = slices.Repeat([]float64{math.Inf(-1)}, n)
 		case Mean:
 			g.means = make([]float64, n)
-		case Count:
-		default:
-			return nil, fmt.Errorf("grid: unknown statistic %d", s)
 		}
 	}
 	return g, nil
+}
+
+// checkSize refuses a frame if grids on it take more memory than spec.MaxBytes allows:
+// perCell bytes a cell, and unless they bin, the centres of the rows and columns that
+// each of the grids keeps.
+func checkSize(spec Spec, f Frame, perCell, grids int64) error {
+	if f.Width <= 0 || f.Height <= 0 {
+		return nil // New refuses these
+	}
+	limit := spec.MaxBytes
+	if limit <= 0 {
+		limit = DefaultMaxBytes
+	}
+	cells := int64(f.Width) * int64(f.Height) // under 1<<62, from two positive ints
+	var centres int64
+	if !spec.Bin {
+		centres = grids * 8 * (int64(f.Width) + int64(f.Height))
+	}
+	// cells*perCell + centres > limit, without overflowing.
+	if cells <= (limit-centres)/perCell && centres <= limit {
+		return nil
+	}
+	need := float64(cells)*float64(perCell) + float64(centres)
+	return fmt.Errorf("%w: %d by %d cells of %v from (%v, %v) to (%v, %v) would take %s, and the limit is %s",
+		ErrTooLarge, f.Width, f.Height, f.Resolution, f.OriginX, f.OriginY,
+		f.OriginX+float64(f.Width)*f.Resolution, f.OriginY+float64(f.Height)*f.Resolution,
+		byteSize(need), byteSize(float64(limit)))
+}
+
+// byteSize formats a number of bytes for an error.
+func byteSize(n float64) string {
+	if n < 1<<10 {
+		return fmt.Sprintf("%.0f bytes", n)
+	}
+	units := []string{"KiB", "MiB", "GiB", "TiB", "PiB"}
+	n /= 1 << 10
+	i := 0
+	for n >= 1<<10 && i < len(units)-1 {
+		n /= 1 << 10
+		i++
+	}
+	return fmt.Sprintf("%.1f %s", n, units[i])
 }
 
 // real returns a real coordinate, correctly rounded and the same on every platform. A
@@ -445,6 +516,12 @@ type TerrainModels struct {
 func NewTerrain(spec Spec, isGround func(p *las.Points, i int) bool) (*TerrainModels, error) {
 	if spec.Frame == nil {
 		return nil, errors.New("grid: NewTerrain needs a Frame: Terrain finds one from its points")
+	}
+	// Two grids of Count and a statistic each, and the canopy heights Layers makes.
+	f := *spec.Frame
+	f.Resolution = spec.Resolution
+	if err := checkSize(spec, f, 2*(4+8)+8, 2); err != nil {
+		return nil, err
 	}
 	t := &TerrainModels{defaultGround: isGround == nil}
 	if isGround == nil {

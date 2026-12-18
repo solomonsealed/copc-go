@@ -2,6 +2,7 @@ package grid
 
 import (
 	"context"
+	"errors"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -248,6 +249,102 @@ func TestRefuses(t *testing.T) {
 	}
 	if _, err := Build(ctx, points(0, 0, 1, 1e6, 1e6, 1), Spec{Resolution: 1e-6}); err == nil {
 		t.Error("a grid of 10^24 cells was accepted")
+	}
+}
+
+// One stray point at the origin beside a point at Autzen-like state-plane coordinates,
+// gridded at a resolution of 1, makes a frame of 637001 by 851001 cells, 14 TiB of
+// every statistic. Go can't recover from failing to allocate that, so New, Build,
+// Terrain and NewTerrain refuse it first, with its extent in the error (#44).
+func TestOutlierFrame(t *testing.T) {
+	ctx := context.Background()
+	// The limit must be enforced, and by default, before this test hands the
+	// outlier's frame to New: without it, New would try to allocate terabytes.
+	if _, err := New(Spec{Resolution: 1, MaxBytes: 1 << 20, Frame: &Frame{Width: 1000, Height: 1000}}); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("New made 28 MB of cells under a limit of 1 MiB (%v): not trying 14 TiB", err)
+	}
+	if err := checkSize(Spec{}, Frame{Width: 637001, Height: 851001}, 4, 0); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("no limit by default (%v): not trying 14 TiB", err)
+	}
+
+	p := las.NewPoints(6, 0, las.XYZ|las.Classification, 2)
+	p.Scale = [3]float64{0.01, 0.01, 0.01}
+	p.X[1], p.Y[1] = 63700000, 85100000 // (637000, 851000); point 0 is (0, 0)
+	spec := Spec{Resolution: 1}
+	e := NewExtent(spec)
+	if err := e.Add(p); err != nil {
+		t.Fatal(err)
+	}
+	f, err := e.Frame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f != (Frame{Resolution: 1, Width: 637001, Height: 851001}) {
+		t.Fatalf("frame %+v", f)
+	}
+	const where = "grid: over the memory limit: 637001 by 851001 cells of 1 from (0, 0) to (637001, 851001) would take "
+	// Every statistic takes 28 bytes a cell; the terrain models 32.
+	stats, terrain := where+"13.8 TiB, and the limit is 4.0 GiB", where+"15.8 TiB, and the limit is 4.0 GiB"
+	on := spec
+	on.Frame = &f
+	_, err = New(on)
+	wantTooLarge(t, "New", err, stats)
+	_, err = NewTerrain(on, nil)
+	wantTooLarge(t, "NewTerrain", err, terrain)
+	_, err = Build(ctx, p, spec)
+	wantTooLarge(t, "Build", err, stats)
+	_, _, err = Terrain(ctx, p, spec, nil)
+	wantTooLarge(t, "Terrain", err, terrain)
+}
+
+func wantTooLarge(t *testing.T, name string, err error, want string) {
+	t.Helper()
+	if !errors.Is(err, ErrTooLarge) || err.Error() != want {
+		t.Errorf("%s: %v, want %s", name, err, want)
+	}
+}
+
+// MaxBytes counts 4 bytes a cell for Count, 8 for each other statistic, and 8 for the
+// centre of each row and column unless the grid bins. A limit of exactly that is
+// enough.
+func TestMaxBytes(t *testing.T) {
+	f := &Frame{Width: 10, Height: 10}
+	for _, c := range []struct {
+		name    string
+		spec    Spec
+		terrain bool
+		need    int64
+	}{
+		{"count, binned", Spec{Bin: true, Stats: []Stat{Count}}, false, 400},
+		{"count", Spec{Stats: []Stat{Count}}, false, 400 + 160},
+		{"every statistic", Spec{}, false, 2800 + 160},
+		{"min twice", Spec{Bin: true, Stats: []Stat{Min, Min}}, false, 1200},
+		{"terrain, binned", Spec{Bin: true}, true, 3200},
+		{"terrain", Spec{}, true, 3200 + 320},
+	} {
+		for _, limit := range []int64{c.need, c.need - 1} {
+			spec := c.spec
+			spec.Resolution, spec.Frame, spec.MaxBytes = 1, f, limit
+			var err error
+			if c.terrain {
+				_, err = NewTerrain(spec, nil)
+			} else {
+				_, err = New(spec)
+			}
+			if limit == c.need && err != nil {
+				t.Errorf("%s: %v", c.name, err)
+			} else if limit < c.need && !errors.Is(err, ErrTooLarge) {
+				t.Errorf("%s: %d bytes for %d: %v", c.name, limit, c.need, err)
+			}
+		}
+	}
+	err := checkSize(Spec{MaxBytes: 1000}, Frame{Resolution: 0.5, OriginX: -2, OriginY: 3, Width: 40, Height: 30}, 4, 0)
+	if want := "grid: over the memory limit: 40 by 30 cells of 0.5 from (-2, 3) to (18, 18) would take 4.7 KiB, and the limit is 1000 bytes"; err == nil || err.Error() != want {
+		t.Errorf("%v, want %s", err, want)
+	}
+	// The largest frame Extent makes, without overflowing.
+	if err := checkSize(Spec{MaxBytes: math.MaxInt64}, Frame{Width: math.MaxInt32, Height: math.MaxInt32}, 32, 2); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("2^62 cells of 32 bytes: %v", err)
 	}
 }
 

@@ -23,6 +23,7 @@ open. Plan: "copc-go: pure-Go LAS, LAZ and COPC", in Notion.
 | 2026-10-31 | COGs go through geotiff-go in `gridcog`, a module of its own, for now | See "COG output" |
 | 2026-12-17 | `gridcog` requires a commit of geotiff-go's main, and CI tests it | geotiff-go is public, under MIT, with no tag: see "COG output" |
 | 2026-12-18 | Writers order each axis's header bounds after scaling, and builds order a header's | With a negative scale, LASzip and laspy store the raw minimum's coordinate as the maximum, an inverted box. Go's header then differs from theirs; no corpus file has a negative scale |
+| 2026-12-18 | A grid's cells take at most `Spec.MaxBytes`, 4 GiB by default, and `copc rasterize -max-bytes` | A frame covers every point, and one stray point made it 14 TiB (#44). Go can't recover from failing to allocate, so the size is checked first. 4 GiB is about 150 million cells of every statistic, 12,000 by 12,000 |
 
 ## The golaz gate
 

@@ -67,7 +67,7 @@ func usage() {
   copc validate [-deep] FILE
   copc query [-bounds minx,miny,maxx,maxy] [-resolution r] [-csv] FILE
   copc translate [-format n] [-memory bytes] [-temp dir] [-wkt text] [-scan-bounds] IN... OUT
-  copc rasterize [-resolution r] [-stats min,max,mean,count] [-classes 2,6] IN OUT.zarr|OUT.icechunk`)
+  copc rasterize [-resolution r] [-stats min,max,mean,count] [-classes 2,6] [-max-bytes n] IN OUT.zarr|OUT.icechunk`)
 	os.Exit(2)
 }
 
