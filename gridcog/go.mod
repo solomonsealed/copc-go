@@ -4,7 +4,7 @@ go 1.26
 
 require (
 	github.com/solomonsealed/copc-go v0.1.0
-	github.com/solomonsealed/geotiff-go v0.1.0
+	github.com/solomonsealed/geotiff-go v0.1.1
 	github.com/solomonsealed/zarr-go v0.3.0
 )
 
