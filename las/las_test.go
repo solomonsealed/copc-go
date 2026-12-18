@@ -318,6 +318,36 @@ func TestWriterChecks(t *testing.T) {
 	}
 }
 
+func TestWriterBoundsWithNegativeScale(t *testing.T) {
+	h := &Header{VersionMajor: 1, VersionMinor: 4, Format: 6, RecordLength: 30,
+		Scale: [3]float64{-0.5, 2, -3}, Offset: [3]float64{10, 20, 30}}
+	p := NewPoints(6, 0, All, 2)
+	p.Scale, p.Offset = h.Scale, h.Offset
+	p.X[0], p.Y[0], p.Z[0] = -2, -1, -2
+	p.X[1], p.Y[1], p.Z[1] = 6, 4, 5
+	for i := range 2 {
+		p.ReturnNumber[i], p.NumberOfReturns[i] = 1, 1
+	}
+	out := &MemoryOutput{}
+	w, err := NewWriter(out, h, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.WritePoints(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := ParseHeader(out.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Min != [3]float64{7, 18, 15} || got.Max != [3]float64{11, 28, 36} {
+		t.Errorf("bounds %v to %v", got.Min, got.Max)
+	}
+}
+
 func TestColumnBytes(t *testing.T) {
 	if n := ColumnBytes(7, 0, XYZ|Classification); n != 13 {
 		t.Errorf("XYZ and classification: %d bytes", n)
