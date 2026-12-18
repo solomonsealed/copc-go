@@ -84,7 +84,7 @@ type Spec struct {
 
 // DefaultMaxBytes is the memory a grid's cells take at most unless Spec.MaxBytes says
 // otherwise: 4 GiB, about 150 million cells of every statistic.
-const DefaultMaxBytes = 4 << 30
+const DefaultMaxBytes int64 = 4 << 30
 
 // ErrTooLarge is the error, wrapped with the grid's frame, for a grid whose cells would
 // take more memory than Spec.MaxBytes allows.
@@ -174,6 +174,9 @@ func newGrid(spec Spec, f Frame) (*Grid, error) {
 		g.centerY = centers(f.OriginY, f.Resolution, f.Height)
 	}
 	for _, s := range stats {
+		if g.stats[s] {
+			continue
+		}
 		g.stats[s] = true
 		switch s {
 		case Min:
@@ -191,6 +194,9 @@ func newGrid(spec Spec, f Frame) (*Grid, error) {
 // perCell bytes a cell, and unless they bin, the centres of the rows and columns that
 // each of the grids keeps.
 func checkSize(spec Spec, f Frame, perCell, grids int64) error {
+	if f.Width <= 0 || f.Height <= 0 {
+		return nil // New refuses these
+	}
 	limit := spec.MaxBytes
 	if limit <= 0 {
 		limit = DefaultMaxBytes
