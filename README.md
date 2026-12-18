@@ -189,7 +189,7 @@ panic, after fixes for what it found earlier.
 ## Limitations
 
 - COG output is in [`gridcog`](gridcog), a module of its own
-  (`go get github.com/solomonsealed/copc-go/gridcog`) that requires copc-go v0.1.0 and geotiff-go v0.1.0.
+  (`go get github.com/solomonsealed/copc-go/gridcog`) that requires copc-go v0.1.0 and geotiff-go v0.1.1.
   `grid` and `copc rasterize` write Zarr and Icechunk.
 - Waveform data: wave packet fields are read and written, but the samples they point to are
   not. COPC's formats 6 to 8 have no wave packets, so `build` drops them.
