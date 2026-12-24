@@ -21,7 +21,10 @@
 
 package codec
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"errors"
+)
 
 // GPS time constants shared across v2, v3, v4.
 // v2 uses CODE_FULL=512, TOTAL=516 (matches C++ lasreaditemcompressed_v2.cpp).
@@ -37,6 +40,14 @@ const (
 	gpstimeMultiCodeFullV3 = gpstimeMulti2 - gpstimeMultiMinus2 + 1 // 511 (v3/v4 CODE_FULL)
 	gpstimeMultiTotalV3    = gpstimeMulti2 - gpstimeMultiMinus2 + 5 // 515 (v3/v4 total symbols)
 )
+
+// maxGPSTimeSwitches is how many times in a row one GPS time may switch to
+// another of its four sequences. LASzip's encoder switches at most once per
+// point. A reader with no limit follows a corrupt stream that repeats the
+// switch symbol until the stack overflows, which ends the process.
+const maxGPSTimeSwitches = 4
+
+var errGPSTimeSwitches = errors.New("GPS time switches sequence without end")
 
 // u8Clamp mirrors C++ U8_CLAMP(n).
 func u8Clamp(n int32) uint8 {
@@ -320,7 +331,13 @@ func (r *LASreadItemCompressedGpsTime11v2) Init(item []byte, _ *uint32) error {
 	return nil
 }
 
-func (r *LASreadItemCompressedGpsTime11v2) Read(item []byte, context *uint32) error {
+func (r *LASreadItemCompressedGpsTime11v2) Read(item []byte, _ *uint32) error {
+	return r.read(item, 0)
+}
+
+// read decodes one GPS time. switches is how many sequence switches it has
+// already decoded for this time.
+func (r *LASreadItemCompressedGpsTime11v2) read(item []byte, switches int) error {
 	if r.lastGPSTimeDiff[r.last] == 0 {
 		multi, err := r.dec.DecodeSymbol(r.mGPSTime0diff)
 		if err != nil {
@@ -349,8 +366,11 @@ func (r *LASreadItemCompressedGpsTime11v2) Read(item []byte, context *uint32) er
 			r.lastGPSTimeDiff[r.last] = 0
 			r.multiExtremeCounter[r.last] = 0
 		} else if multi > 2 {
+			if switches == maxGPSTimeSwitches {
+				return errGPSTimeSwitches
+			}
 			r.last = (r.last + multi - 2) & 3
-			return r.Read(item, context) // recursive tail-call to another slot
+			return r.read(item, switches+1) // read again from the other sequence
 		}
 	} else {
 		multi, err := r.dec.DecodeSymbol(r.mGPSTimeMulti)
@@ -431,8 +451,11 @@ func (r *LASreadItemCompressedGpsTime11v2) Read(item []byte, context *uint32) er
 			r.lastGPSTimeDiff[r.last] = 0
 			r.multiExtremeCounter[r.last] = 0
 		} else if multi >= gpstimeMultiCodeFull2 {
+			if switches == maxGPSTimeSwitches {
+				return errGPSTimeSwitches
+			}
 			r.last = (r.last + multi - gpstimeMultiCodeFull2) & 3
-			return r.Read(item, context)
+			return r.read(item, switches+1)
 		}
 	}
 	binary.LittleEndian.PutUint64(item[:8], r.lastGPSTime[r.last])

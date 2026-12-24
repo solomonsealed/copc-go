@@ -832,6 +832,12 @@ func (r *LASreadItemCompressedPoint14v3) Read(item []byte, context *uint32) erro
 }
 
 func (r *LASreadItemCompressedPoint14v3) readGPSTime(c *LAScontextPOINT14) error {
+	return r.readGPSTimeSeq(c, 0)
+}
+
+// readGPSTimeSeq decodes one GPS time. switches is how many sequence switches
+// it has already decoded for this time.
+func (r *LASreadItemCompressedPoint14v3) readGPSTimeSeq(c *LAScontextPOINT14, switches int) error {
 	last := c.Last
 	if c.LastGPSTimeDiff[last] == 0 {
 		multi, err := r.decGPSTime.DecodeSymbol(c.MGPSTime0Diff)
@@ -864,8 +870,11 @@ func (r *LASreadItemCompressedPoint14v3) readGPSTime(c *LAScontextPOINT14) error
 			c.MultiExtremeCounter[c.Last] = 0
 		} else {
 			// switch to another sequence
+			if switches == maxGPSTimeSwitches {
+				return errGPSTimeSwitches
+			}
 			c.Last = (c.Last + multi - 1) & 3
-			return r.readGPSTime(c)
+			return r.readGPSTimeSeq(c, switches+1)
 		}
 	} else {
 		multi, err := r.decGPSTime.DecodeSymbol(c.MGPSTimeMulti)
@@ -946,8 +955,11 @@ func (r *LASreadItemCompressedPoint14v3) readGPSTime(c *LAScontextPOINT14) error
 			c.LastGPSTimeDiff[c.Last] = 0
 			c.MultiExtremeCounter[c.Last] = 0
 		} else if multi > gpstimeMultiCodeFullV3 {
+			if switches == maxGPSTimeSwitches {
+				return errGPSTimeSwitches
+			}
 			c.Last = (c.Last + multi - gpstimeMultiCodeFullV3) & 3
-			return r.readGPSTime(c)
+			return r.readGPSTimeSeq(c, switches+1)
 		}
 	}
 	// Write GPS time to bytes 32-39 of lastItem (40-byte LAStempReadPoint10 layout)
