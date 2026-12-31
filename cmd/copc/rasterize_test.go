@@ -190,6 +190,46 @@ func TestRasterizeInBatches(t *testing.T) {
 	}
 }
 
+// A grid gets its points' coordinate reference system from an EVLR as from a VLR.
+func TestRasterizeWKTInEVLR(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	r, err := copc.OpenLAZ(ctx, zarr.NewLocalStoreReadOnly(filepath.Dir(corpusFile("x"))), "terrain_pf7.las", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := r.ReadAll(ctx, las.All)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := []las.VLR{{UserID: las.ProjectionUserID, RecordID: las.WKTRecordID, Data: append([]byte(r.CRS()), 0)}}
+	for name, records := range map[string][2][]las.VLR{"vlr": {record, nil}, "evlr": {nil, record}} {
+		var file las.MemoryOutput
+		w, err := las.NewWriter(&file, r.Header(), records[0], records[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.WritePoints(p); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		in := filepath.Join(dir, name+".las")
+		if err := os.WriteFile(in, file.Data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := runRasterize(ctx, []string{"-resolution", "5", in, filepath.Join(dir, name+".zarr")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	meta, err := os.ReadFile(filepath.Join(dir, "vlr.zarr", "spatial_ref", "zarr.json"))
+	if err != nil || !bytes.Contains(meta, []byte("crs_wkt")) {
+		t.Fatalf("the grid of a file with its WKT in a VLR has no crs_wkt: %v", err)
+	}
+	sameTree(t, filepath.Join(dir, "vlr.zarr"), filepath.Join(dir, "evlr.zarr"))
+}
+
 // One stray point at the origin beside the rest makes a frame of terabytes, which
 // rasterize refuses before allocating, with the frame's extent and how to get past it
 // in the error (#44).

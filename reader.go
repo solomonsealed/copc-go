@@ -127,11 +127,54 @@ func (r *Reader) ExtraDims() []las.ExtraDim { return r.extra }
 // LASzip returns the file's LASzip record, or nil if its points are not compressed.
 func (r *Reader) LASzip() *laz.VLR { return r.lazVLR }
 
-// CRS returns the file's coordinate reference system as OGC WKT, or "" if it has
-// no WKT record. GeoKeys reads the GeoTIFF records of older files.
+// CRS returns the file's coordinate reference system as OGC WKT, or "" if its VLRs have
+// no WKT record: WKT looks in the EVLRs too. GeoKeys reads the GeoTIFF records of older
+// files.
 func (r *Reader) CRS() string { return las.WKT(r.vlrs) }
 
-// GeoKeys returns the file's GeoTIFF keys, or nil if it has none.
+// maxWKTSearch is how many EVLRs WKT looks at. Each takes a request, and a header can claim
+// four billion of them, where writers make a few.
+const maxWKTSearch = 1000
+
+// WKT returns the file's coordinate reference system as OGC WKT, or "" if it has no WKT
+// record. LAS 1.4 lets that record be an EVLR, after the points: if the VLRs have none, WKT
+// goes through the EVLRs' headers for it. It reads no other EVLR's data, as the waveforms of
+// a file can take gigabytes. A file with two WKT records is in error, says LAS 1.4: the
+// VLRs' counts then, as in PDAL.
+func (r *Reader) WKT(ctx context.Context) (string, error) {
+	if wkt := r.CRS(); wkt != "" {
+		return wkt, nil
+	}
+	h := r.header
+	at := int64(min(h.EVLRStart, math.MaxInt64))
+	for i := range h.EVLRCount {
+		if i == maxWKTSearch {
+			return "", fmt.Errorf("copc: %s: no WKT record in the VLRs and the first %d of %d EVLRs", r.src.key, i, h.EVLRCount)
+		}
+		head, err := r.src.upTo(ctx, at, las.EVLRHeaderSize)
+		if err != nil {
+			return "", err
+		}
+		v, _ := las.ParseEVLRs(head, 1)
+		if len(v) == 0 {
+			break // the file ends here, whatever the count says
+		}
+		at = satAdd(at, las.EVLRHeaderSize)
+		size := int64(min(binary.LittleEndian.Uint64(head[20:]), math.MaxInt64))
+		if !v[0].Is(las.ProjectionUserID, las.WKTRecordID) {
+			at = satAdd(at, size)
+			continue
+		}
+		if size > r.opts.MaxChunkBytes {
+			return "", fmt.Errorf("copc: %s: WKT record of %d bytes, more than the limit of %d", r.src.key, size, r.opts.MaxChunkBytes)
+		}
+		v[0].Data, err = r.src.get(ctx, at, size)
+		return las.WKT(v), err
+	}
+	return "", nil
+}
+
+// GeoKeys returns the GeoTIFF keys of the file's VLRs, or nil if they have none.
 func (r *Reader) GeoKeys() (*las.GeoKeys, error) { return las.ParseGeoKeys(r.vlrs) }
 
 // EVLRs returns the file's extended VLRs, reading them the first time.

@@ -131,8 +131,13 @@ func (f *File) Header() *las.Header { return f.reader.Header() }
 // Info returns the COPC info record.
 func (f *File) Info() Info { return f.info }
 
-// CRS returns the coordinate reference system as WKT, for geozarr-go's ParseWKT.
+// CRS returns the coordinate reference system as WKT, for geozarr-go's ParseWKT, or "" if
+// the VLRs have none: WKT looks in the EVLRs too.
 func (f *File) CRS() string { return f.reader.CRS() }
+
+// WKT returns the coordinate reference system as WKT, wherever the file keeps it, or ""
+// if it has none. See Reader.WKT.
+func (f *File) WKT(ctx context.Context) (string, error) { return f.reader.WKT(ctx) }
 
 // VLRs returns the file's variable-length records.
 func (f *File) VLRs() []las.VLR { return f.reader.VLRs() }

@@ -250,15 +250,21 @@ func (b *builder) scan(ctx context.Context) error {
 			b.gpsStd = h.GlobalEncoding&las.EncodingGPSStandard != 0
 			b.dims = r.ExtraDims()
 			firstDims = las.MarshalExtraBytes(b.dims)
-			if b.opts.WKT == "" {
-				wkt = wktOf(r)
-			}
 		}
 		if !b.opts.DropExtraBytes && (h.ExtraBytes() != b.extra || !slices.Equal(las.MarshalExtraBytes(r.ExtraDims()), firstDims)) {
 			return fmt.Errorf("build: %s has other extra bytes than %s: set DropExtraBytes to leave them out", in.Key, b.opts.Inputs[0].Key)
 		}
-		if b.opts.WKT == "" && wktOf(r) != wkt {
-			return fmt.Errorf("build: %s and %s have different coordinate reference systems: set WKT if they are the same", in.Key, b.opts.Inputs[0].Key)
+		if b.opts.WKT == "" {
+			own, err := wktOf(ctx, r)
+			if err != nil {
+				return err
+			}
+			if i == 0 {
+				wkt = own
+			}
+			if own != wkt {
+				return fmt.Errorf("build: %s and %s have different coordinate reference systems: set WKT if they are the same", in.Key, b.opts.Inputs[0].Key)
+			}
 		}
 		if h.PointCount > 0 && las.HasGPSTime(h.Format) {
 			std := h.GlobalEncoding&las.EncodingGPSStandard != 0
@@ -386,19 +392,24 @@ func cubeOf(b las.Bounds, pad [3]float64) (center [3]float64, half float64) {
 	}
 }
 
-// wktOf returns an input's WKT, under the usual user ID or the one liblas wrote.
-func wktOf(r *copc.Reader) string {
+// wktOf returns an input's WKT, under the usual user ID or the one liblas wrote, from its
+// VLRs or else its EVLRs.
+func wktOf(ctx context.Context, r *copc.Reader) (string, error) {
 	if w := r.CRS(); w != "" {
-		return w
+		return w, nil
 	}
 	for _, v := range r.VLRs() {
 		if v.RecordID == las.WKTRecordID {
 			copyOf := v
 			copyOf.UserID = las.ProjectionUserID
-			return las.WKT([]las.VLR{copyOf})
+			return las.WKT([]las.VLR{copyOf}), nil
 		}
 	}
-	return ""
+	w, err := r.WKT(ctx)
+	if err != nil {
+		return "", fmt.Errorf("build: can't look for a WKT record: %w: set WKT", err)
+	}
+	return w, nil
 }
 
 // scanBounds reads all of an input's coordinates for its real bounds.
