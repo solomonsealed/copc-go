@@ -23,7 +23,6 @@ import (
 	"math"
 	"runtime"
 	"slices"
-	"sort"
 	"sync"
 
 	zarr "github.com/solomonsealed/zarr-go"
@@ -151,8 +150,9 @@ type builder struct {
 	info    copc.Info
 	lo      [3]float64 // the cube's lowest corner
 	side    float64
-	depth   int32 // the level where cells can no longer tell raw coordinates apart
-	limit   int64 // the most bytes of records to hold for one bucket
+	sides   [maxLevel + 1]float64 // of each level's nodes, as copc.Info.Cube computes them
+	depth   int32                 // the level where cells can no longer tell raw coordinates apart
+	limit   int64                 // the most bytes of records to hold for one bucket
 	leaf    int
 	workers chan *worker
 	prefix  string          // of temporary keys
@@ -343,6 +343,9 @@ func (b *builder) scan(ctx context.Context) error {
 		CenterX: center[0], CenterY: center[1], CenterZ: center[2],
 		HalfSize: half, Spacing: b.side / CellsPerAxis,
 	}
+	for level := range b.sides {
+		b.sides[level] = 2 * half / math.Pow(2, float64(level))
+	}
 	finest := min(unit[0], unit[1], unit[2])
 	// Past the level whose cells are smaller than a raw unit, points that share a cell
 	// share coordinates, and no deeper level can tell them apart.
@@ -490,17 +493,12 @@ func (b *builder) newWriter(out las.Output) (*copc.Writer, error) {
 	return copc.NewWriter(out, h, b.info, &copc.WriterOptions{VLRs: vlrs, PageEntries: b.opts.PageEntries})
 }
 
-// sideAt returns the side of a level's nodes, as copc.Info.Cube computes it.
-func (b *builder) sideAt(level int32) float64 {
-	return 2 * b.info.HalfSize / math.Pow(2, float64(level))
-}
-
 // indexOf returns which of a level's 2^level nodes along an axis holds a coordinate: a
 // point on the edge between two belongs to the upper one. It agrees with
 // copc.Info.Cube's ends, whatever rounding the division does.
 func (b *builder) indexOf(v float64, axis int, level int32) int32 {
 	lo := b.lo[axis]
-	side := b.sideAt(level)
+	side := b.sides[level]
 	limit := int32(1) << level
 	i := int32(math.Floor((v - lo) / side))
 	i = max(min(i, limit-1), 0)
@@ -819,7 +817,14 @@ type worker struct {
 	enc   *laz.Encoder
 	cells []uint64 // two bits per cell of a node's grid: how many points it has
 	buf   []byte
-	order []uint32
+	times []timed
+}
+
+// timed is a point to sort by its GPS time.
+type timed struct {
+	gps float64
+	at  uint32 // the point's place among those to sort, which ties keep
+	i   uint32 // its record
 }
 
 // nodeOut is an encoded node, waiting for its turn to go out.
@@ -1058,7 +1063,7 @@ func gcd(a, b int) int {
 // others too.
 func (b *builder) sample(wk *worker, data []byte, k copc.Key, idx []uint32) (kept, rest []uint32) {
 	clear(wk.cells)
-	side := b.sideAt(k.Level)
+	side := b.sides[k.Level]
 	cell := side / CellsPerAxis
 	lo := [3]float64{b.lo[0] + float64(k.X)*side, b.lo[1] + float64(k.Y)*side, b.lo[2] + float64(k.Z)*side}
 	share := uint64(nodePerCell)
@@ -1098,12 +1103,18 @@ func (b *builder) encode(ctx context.Context, wk *worker, data []byte, k copc.Ke
 	if err := ctx.Err(); err != nil {
 		return nodeOut{}, err
 	}
-	sort.SliceStable(idx, func(p, q int) bool {
-		return gpsOf(data[int(idx[p])*b.size:]) < gpsOf(data[int(idx[q])*b.size:])
+	// The records lie scattered over data. Reading their times first, and once, makes the
+	// sort several times faster than looking them up for each comparison.
+	wk.times = wk.times[:0]
+	for at, i := range idx {
+		wk.times = append(wk.times, timed{gpsOf(data[int(i)*b.size:]), uint32(at), i})
+	}
+	slices.SortFunc(wk.times, func(p, q timed) int {
+		return cmp.Or(cmp.Compare(p.gps, q.gps), cmp.Compare(p.at, q.at))
 	})
 	wk.buf = wk.buf[:0]
-	for _, i := range idx {
-		wk.buf = append(wk.buf, data[int(i)*b.size:(int(i)+1)*b.size]...)
+	for _, p := range wk.times {
+		wk.buf = append(wk.buf, data[int(p.i)*b.size:(int(p.i)+1)*b.size]...)
 	}
 	chunk, err := wk.enc.EncodeRecords(nil, wk.buf, len(idx))
 	if err != nil {
