@@ -90,6 +90,49 @@ func TestRadius(t *testing.T) {
 	}
 }
 
+// A point counts in the cells whose centre is closer than the radius and in no others,
+// also where a centre is exactly that far away.
+func TestReach(t *testing.T) {
+	rng := rand.New(rand.NewPCG(58, 0))
+	for range 1000 {
+		res := []float64{1, 0.5, 0.1, 3}[rng.IntN(4)]
+		spec := Spec{
+			Resolution: res,
+			Radius:     res * []float64{0, 0.2, 0.5, 1, 1.5, 2, 3.7}[rng.IntN(7)], // 0 is the default
+			Frame:      &Frame{OriginX: float64(rng.IntN(9)) - 4, OriginY: float64(rng.IntN(9)) - 4, Width: 1 + rng.IntN(9), Height: 1 + rng.IntN(9)},
+		}
+		g, err := New(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := New(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 20 {
+			// Half of a cell apart, so that distances meet the radius, or anywhere.
+			x := want.OriginX + res/2*float64(rng.IntN(2*want.Width+9)-4)
+			y := want.OriginY + res/2*float64(rng.IntN(2*want.Height+9)-4)
+			if rng.IntN(4) == 0 {
+				x, y = x+res*rng.Float64(), y+res*rng.Float64()
+			}
+			v := rng.Float64()
+			g.addPoint(x, y, v)
+			for j, cy := range want.centerY {
+				for i, cx := range want.centerX {
+					dx, dy := cx-x, cy-y
+					if math.Sqrt(float64(dx*dx)+float64(dy*dy)) < want.radius {
+						want.update(i, j, v)
+					}
+				}
+			}
+		}
+		if !slices.Equal(g.Count, want.Count) || !slices.Equal(g.Min, want.Min) || !slices.Equal(g.Max, want.Max) || !slices.Equal(g.means, want.means) {
+			t.Fatalf("resolution %v, radius %v, frame %+v: counts %v, want %v", res, g.radius, g.Frame, g.Count, want.Count)
+		}
+	}
+}
+
 func TestKeepAndValue(t *testing.T) {
 	ctx := context.Background()
 	p := points(0, 0, 1, 0, 0, 2)

@@ -386,8 +386,20 @@ func (g *Grid) addPoint(x, y, v float64) {
 	colHi := int(min(col+reach, float64(g.Width-1)))
 	rowLo := int(max(row-reach, 0))
 	rowHi := int(min(row+reach, float64(g.Height-1)))
+	// Most of that square is too far away. A cell in a column or a row whose centre is a
+	// radius away does not count: the square root of dx*dx is dx to the last bit, and
+	// adding dy*dy makes it no smaller.
+	for colLo <= colHi && x-g.centerX[colLo] >= g.radius {
+		colLo++
+	}
+	for colLo <= colHi && g.centerX[colHi]-x >= g.radius {
+		colHi--
+	}
 	for j := rowLo; j <= rowHi; j++ {
 		dy := g.centerY[j] - y
+		if math.Abs(dy) >= g.radius {
+			continue
+		}
 		for i := colLo; i <= colHi; i++ {
 			dx := g.centerX[i] - x
 			if math.Sqrt(float64(dx*dx)+float64(dy*dy)) < g.radius {
