@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"iter"
 	"math"
-	"sync"
 
 	zarr "github.com/solomonsealed/zarr-go"
 
@@ -23,7 +22,8 @@ const batchPoints = 50000
 // and set up a decompressor, as the COPC specification promises.
 const prefixBytes = 589
 
-// Reader reads a LAS or LAZ file from a store. It is safe for concurrent use.
+// Reader reads a LAS or LAZ file from a store. It is safe for concurrent use: a call that
+// needs what another is reading waits for it, but no longer than its own context.
 type Reader struct {
 	src    source
 	opts   Options
@@ -33,12 +33,12 @@ type Reader struct {
 	lazVLR *laz.VLR
 
 	// A failure is not kept: it may be the network's, and gone on the next try.
-	tableMu    sync.Mutex
+	tableMu    turn
 	tableRead  bool
 	table      []laz.Chunk
 	sequential bool // no usable chunk table: chunks have to be read in turn
 
-	evlrMu   sync.Mutex
+	evlrMu   turn
 	evlrRead bool
 	evlrs    []las.VLR
 }
@@ -46,12 +46,33 @@ type Reader struct {
 // OpenLAZ opens a LAS or LAZ file: it reads the header and the VLRs. opts may be
 // nil.
 func OpenLAZ(ctx context.Context, store zarr.Store, key string, opts *Options) (*Reader, error) {
-	r := &Reader{src: source{store: store, key: key}, opts: opts.withDefaults()}
+	r := &Reader{src: source{store: store, key: key}, opts: opts.withDefaults(), tableMu: make(turn, 1), evlrMu: make(turn, 1)}
 	if err := r.open(ctx); err != nil {
 		return nil, err
 	}
 	return r, nil
 }
+
+// turn is a mutex that waits no longer than a context: the caller that holds it may be
+// waiting for the network.
+type turn chan struct{}
+
+// lock takes the turn at once if it is free, whatever ctx says, and otherwise waits.
+func (t turn) lock(ctx context.Context) error {
+	select {
+	case t <- struct{}{}:
+		return nil
+	default:
+	}
+	select {
+	case t <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (t turn) unlock() { <-t }
 
 func (r *Reader) open(ctx context.Context) error {
 	data, err := r.src.prefix(ctx, prefixBytes)
@@ -179,8 +200,10 @@ func (r *Reader) GeoKeys() (*las.GeoKeys, error) { return las.ParseGeoKeys(r.vlr
 
 // EVLRs returns the file's extended VLRs, reading them the first time.
 func (r *Reader) EVLRs(ctx context.Context) ([]las.VLR, error) {
-	r.evlrMu.Lock()
-	defer r.evlrMu.Unlock()
+	if err := r.evlrMu.lock(ctx); err != nil {
+		return nil, fmt.Errorf("copc: %s: %w", r.src.key, err)
+	}
+	defer r.evlrMu.unlock()
 	if r.evlrRead {
 		return r.evlrs, nil
 	}
@@ -203,8 +226,10 @@ func (r *Reader) EVLRs(ctx context.Context) ([]las.VLR, error) {
 // the first time. It returns nil for uncompressed files and unchunked ones, and
 // for chunked files whose table is missing or damaged, which LASzip reads in turn.
 func (r *Reader) ChunkTable(ctx context.Context) ([]laz.Chunk, error) {
-	r.tableMu.Lock()
-	defer r.tableMu.Unlock()
+	if err := r.tableMu.lock(ctx); err != nil {
+		return nil, fmt.Errorf("copc: %s: %w", r.src.key, err)
+	}
+	defer r.tableMu.unlock()
 	if !r.tableRead {
 		if err := r.readTable(ctx); err != nil {
 			return nil, err
