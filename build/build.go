@@ -69,7 +69,8 @@ type Options struct {
 	// week time or adjusted standard time, as the first input with points and
 	// times has them. Points of a format without GPS time get a time of 0, and
 	// their inputs, like empty ones, have no say in which kind of time the output
-	// holds.
+	// holds. The minimum and maximum that the inputs record for an extra-byte
+	// dimension may differ, and the output then records none.
 	Inputs []copc.Input
 	// Temp holds the buckets while the build runs: any writable store, on disk, in
 	// memory or remote. A build that fits in memory does not touch it. It gets keys
@@ -227,7 +228,6 @@ func (b *builder) scan(ctx context.Context) error {
 	wantRGB, wantNIR := false, false
 	var bounds las.Bounds
 	var pad [3]float64 // how far the bounds grow, in each axis: see cubeOf
-	var firstDims []byte
 	wkt := b.opts.WKT
 	first := true
 	timesFrom := "" // the first input with points and GPS times
@@ -248,10 +248,9 @@ func (b *builder) scan(ctx context.Context) error {
 			b.extra = h.ExtraBytes()
 			// Kept when no input has times: the output's are all 0 then.
 			b.gpsStd = h.GlobalEncoding&las.EncodingGPSStandard != 0
-			b.dims = r.ExtraDims()
-			firstDims = las.MarshalExtraBytes(b.dims)
+			b.dims = slices.Clone(r.ExtraDims())
 		}
-		if !b.opts.DropExtraBytes && (h.ExtraBytes() != b.extra || !slices.Equal(las.MarshalExtraBytes(r.ExtraDims()), firstDims)) {
+		if !b.opts.DropExtraBytes && (h.ExtraBytes() != b.extra || !mergeDims(b.dims, r.ExtraDims())) {
 			return fmt.Errorf("build: %s has other extra bytes than %s: set DropExtraBytes to leave them out", in.Key, b.opts.Inputs[0].Key)
 		}
 		if b.opts.WKT == "" {
@@ -352,6 +351,41 @@ func (b *builder) scan(ctx context.Context) error {
 	b.limit = min(b.opts.MaxMemory/(2*plannedBuckets), math.MaxUint32*int64(b.size))
 	b.log("%d inputs, %d points, format %d; cube of side %.3f, spacing %.3f, at most %d MB a bucket", len(b.inputs), b.total, b.format, b.side, b.info.Spacing, b.limit>>20)
 	return nil
+}
+
+// mergeDims reports whether two inputs describe the same extra bytes. The minimum and the
+// maximum of a dimension describe one input's points and not what the bytes mean, so tiles
+// rarely share them. Where they differ, dims loses them: neither input's hold for both.
+func mergeDims(dims, others []las.ExtraDim) bool {
+	same := func(a, b las.ExtraDim) bool {
+		return slices.Equal(las.MarshalExtraBytes([]las.ExtraDim{a}), las.MarshalExtraBytes([]las.ExtraDim{b}))
+	}
+	if len(dims) != len(others) {
+		return false
+	}
+	for i, d := range dims {
+		if same(d, others[i]) {
+			continue
+		}
+		dims[i] = withoutLimits(d)
+		if !same(dims[i], withoutLimits(others[i])) {
+			return false
+		}
+	}
+	return true
+}
+
+// withoutLimits returns a dimension without its minimum and maximum. LAS 1.4 wants zeros
+// in place of what a record doesn't say.
+func withoutLimits(d las.ExtraDim) las.ExtraDim {
+	if d.Type != las.ExtraUndocumented { // whose Options is a size
+		d.Options &^= las.ExtraOptionMin | las.ExtraOptionMax
+	}
+	d.Min, d.Max = [8]byte{}, [8]byte{}
+	for k := range d.Rest {
+		d.Rest[k].Min, d.Rest[k].Max = [8]byte{}, [8]byte{}
+	}
+	return d
 }
 
 func gpsKind(std bool) string {
