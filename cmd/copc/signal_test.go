@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -88,6 +89,9 @@ func TestInterruptedTranslate(t *testing.T) {
 		{name: "a closed terminal, under nohup", send: []syscall.Signal{syscall.SIGHUP, syscall.SIGTERM}, nohup: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			if !c.nohup && signal.Ignored(c.send[0]) {
+				t.Skipf("the test ignores %v, and so would the command: it runs under nohup or in the background", c.send[0])
+			}
 			dir := t.TempDir()
 			out := filepath.Join(dir, "out.copc.laz")
 			for name, data := range map[string]string{
