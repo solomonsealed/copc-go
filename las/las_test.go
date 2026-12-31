@@ -2,6 +2,7 @@ package las
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math"
 	"testing"
 )
@@ -228,6 +229,39 @@ func TestExtraBytes(t *testing.T) {
 	}
 	if _, err := ExtraDimsOf(vlrs, start-1); err == nil {
 		t.Error("a description of more bytes than the records have was accepted")
+	}
+}
+
+// Each value of a pair or a triple has a no-data value, limits, a scale and an offset of
+// its own. A record has places for three values, and those that its type doesn't use
+// must be zero, so what another writer left there is not kept.
+func TestExtraBytesTuples(t *testing.T) {
+	for _, c := range []struct {
+		typ    ExtraType
+		values int
+	}{{ExtraUndocumented, 1}, {ExtraInt16, 1}, {ExtraFloat64, 1}, {11, 2}, {14, 2}, {20, 2}, {21, 3}, {24, 3}, {30, 3}} {
+		record := make([]byte, 192)
+		record[2], record[3] = byte(c.typ), 31 // every option, or a size of 31 bytes
+		copy(record[4:], "name")
+		copy(record[160:], "description")
+		want := bytes.Clone(record)
+		for i := range 15 { // three each of no-data, minimum, maximum, scale and offset
+			bits := math.Float64bits(float64(i + 1))
+			binary.LittleEndian.PutUint64(record[40+8*i:], bits)
+			if i%3 < c.values {
+				binary.LittleEndian.PutUint64(want[40+8*i:], bits)
+			}
+		}
+		dims, err := ParseExtraBytes(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := MarshalExtraBytes(dims); !bytes.Equal(got, want) {
+			t.Errorf("type %d: the record\n%v came back as\n%v", c.typ, want, got)
+		}
+		if d := dims[0]; c.values == 3 && (d.Scale != 10 || d.Rest[0].Scale != 11 || d.Rest[1].Scale != 12 || d.Offset != 13 || d.Rest[0].Offset != 14 || d.Rest[1].Offset != 15) {
+			t.Errorf("type %d: %+v", c.typ, d)
+		}
 	}
 }
 
