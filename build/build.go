@@ -74,7 +74,8 @@ type Options struct {
 	// Temp holds the buckets while the build runs: any writable store, on disk, in
 	// memory or remote. A build that fits in memory does not touch it. It gets keys
 	// under a prefix of "copc-build-" and a random name, so builds can share a store,
-	// and deletes them at the end. By default a memory store.
+	// and deletes them at the end, also when the build fails or its context ends. By
+	// default a memory store.
 	Temp zarr.WritableStore
 	// Format is the output's point format, 6, 7 or 8. By default it is the smallest
 	// that holds the inputs' fields: 8 with near infrared, 7 with colour, else 6.
@@ -155,6 +156,7 @@ type builder struct {
 	workers chan *worker
 	prefix  string          // of temporary keys
 	keys    map[string]bool // temporary keys in use
+	spilled bool            // whether there ever were any
 	keysMu  sync.Mutex
 }
 
@@ -405,7 +407,7 @@ func wktOf(r *copc.Reader) string {
 func scanBounds(ctx context.Context, r *copc.Reader) (las.Bounds, error) {
 	b := las.Bounds{MinX: math.Inf(1), MinY: math.Inf(1), MinZ: math.Inf(1), MaxX: math.Inf(-1), MaxY: math.Inf(-1), MaxZ: math.Inf(-1)}
 	for p, err := range r.Chunks(ctx, las.XYZ) {
-		if err != nil {
+		if err = cmp.Or(err, ctx.Err()); err != nil {
 			return b, err
 		}
 		for i := range p.Len() {
@@ -521,7 +523,7 @@ func (b *builder) partKey(k copc.Key, part int) string {
 
 func (b *builder) setTemp(ctx context.Context, key string, data []byte) error {
 	b.keysMu.Lock()
-	b.keys[key] = true
+	b.keys[key], b.spilled = true, true
 	b.keysMu.Unlock()
 	return b.opts.Temp.Set(ctx, key, data)
 }
@@ -537,6 +539,9 @@ func (b *builder) deleteTemp(ctx context.Context, key string) error {
 }
 
 func (b *builder) getTemp(ctx context.Context, key string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	data, ok, err := b.opts.Temp.Get(ctx, key, zarr.ByteRange{})
 	if err != nil {
 		return nil, fmt.Errorf("build: temporary store: %w", err)
@@ -556,6 +561,11 @@ func (b *builder) cleanup(ctx context.Context) error {
 		if err := b.opts.Temp.Delete(ctx, key); err != nil && first == nil {
 			first = err
 		}
+	}
+	if b.spilled {
+		// A LocalStore kept the keys in directories, and removes those with this. Other
+		// stores have no such key. If it fails, only empty directories stay.
+		b.opts.Temp.Delete(ctx, b.prefix)
 	}
 	return first
 }
@@ -660,7 +670,7 @@ func (b *builder) bucket(ctx context.Context) ([]*bucketRef, error) {
 	for i := range b.inputs {
 		in := &b.inputs[i]
 		for p, err := range in.r.Chunks(ctx, las.All) {
-			if err != nil {
+			if err = cmp.Or(err, ctx.Err()); err != nil { // a LocalStore doesn't look at ctx
 				return nil, err
 			}
 			if err := b.convert(p, in); err != nil {
@@ -928,7 +938,7 @@ func (b *builder) buildBucket(ctx context.Context, wk *worker, r *bucketRef) ([]
 		idx[i] = uint32(i)
 	}
 	var outs []nodeOut
-	kept, err := b.subtree(wk, data, r.key, idx, &outs)
+	kept, err := b.subtree(ctx, wk, data, r.key, idx, &outs)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -942,7 +952,7 @@ func (b *builder) buildBucket(ctx context.Context, wk *worker, r *bucketRef) ([]
 
 // subtree fills a node from the points in idx and sends the rest down, encoding the
 // nodes below; it returns the points the node keeps.
-func (b *builder) subtree(wk *worker, data []byte, k copc.Key, idx []uint32, outs *[]nodeOut) ([]uint32, error) {
+func (b *builder) subtree(ctx context.Context, wk *worker, data []byte, k copc.Key, idx []uint32, outs *[]nodeOut) ([]uint32, error) {
 	// The root always samples, even if a leaf could hold all the points: its density
 	// is what a coarse query gets.
 	if (len(idx) <= b.leaf && k.Level > 0) || k.Level >= b.depth {
@@ -960,11 +970,11 @@ func (b *builder) subtree(wk *worker, data []byte, k copc.Key, idx []uint32, out
 			continue
 		}
 		child := k.Child(c)
-		childKept, err := b.subtree(wk, data, child, list, outs)
+		childKept, err := b.subtree(ctx, wk, data, child, list, outs)
 		if err != nil {
 			return nil, err
 		}
-		o, err := b.encode(wk, data, child, childKept)
+		o, err := b.encode(ctx, wk, data, child, childKept)
 		if err != nil {
 			return nil, err
 		}
@@ -1037,8 +1047,12 @@ func (b *builder) sample(wk *worker, data []byte, k copc.Key, idx []uint32) (kep
 }
 
 // encode makes a node's chunk: its points in order of GPS time, which copc-validator
-// wants, and ties in the order they arrived.
-func (b *builder) encode(wk *worker, data []byte, k copc.Key, idx []uint32) (nodeOut, error) {
+// wants, and ties in the order they arrived. A bucket's nodes can take many seconds
+// together, so it asks ctx first.
+func (b *builder) encode(ctx context.Context, wk *worker, data []byte, k copc.Key, idx []uint32) (nodeOut, error) {
+	if err := ctx.Err(); err != nil {
+		return nodeOut{}, err
+	}
 	sort.SliceStable(idx, func(p, q int) bool {
 		return gpsOf(data[int(idx[p])*b.size:]) < gpsOf(data[int(idx[q])*b.size:])
 	})
@@ -1125,7 +1139,7 @@ func (b *builder) buildUpper(ctx context.Context, pending []*pendingNode, w *cop
 		for i := range idx {
 			idx[i] = uint32(i)
 		}
-		o, err := b.encode(wk, data, copc.RootKey, idx)
+		o, err := b.encode(ctx, wk, data, copc.RootKey, idx)
 		b.workers <- wk
 		if err != nil {
 			return err
@@ -1168,7 +1182,7 @@ func (b *builder) sampleParent(ctx context.Context, wk *worker, k copc.Key, chil
 			continue
 		}
 		slices.Sort(list) // the order they arrived in
-		o, err := b.encode(wk, pool, children[ci].key, list)
+		o, err := b.encode(ctx, wk, pool, children[ci].key, list)
 		if err != nil {
 			return nil, nil, err
 		}

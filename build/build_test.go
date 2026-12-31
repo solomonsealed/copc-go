@@ -6,11 +6,15 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"math/rand/v2"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	zarr "github.com/solomonsealed/zarr-go"
@@ -323,6 +327,84 @@ func TestFailureCleansUp(t *testing.T) {
 	}
 	if keys, _ := temp.List(ctx, ""); len(keys) != 0 {
 		t.Errorf("temporary keys left after a failure: %v", keys)
+	}
+}
+
+// countReads counts the reads of a store.
+type countReads struct {
+	zarr.Store
+	n atomic.Int64
+}
+
+func (s *countReads) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, bool, error) {
+	s.n.Add(1)
+	return s.Store.Get(ctx, key, r)
+}
+
+// watchedTemp calls a function before each write.
+type watchedTemp struct {
+	zarr.WritableStore
+	before func() error
+}
+
+func (s watchedTemp) Set(ctx context.Context, key string, value []byte) error {
+	if err := s.before(); err != nil {
+		return err
+	}
+	return s.WritableStore.Set(ctx, key, value)
+}
+
+// A build with a directory for its temporary store leaves nothing there however it ends,
+// not even the directories of its keys, and touches nothing else. When its context ends, it
+// stops reading, though neither store here looks at the context.
+func TestLocalTemp(t *testing.T) {
+	memory := zarr.NewMemoryStore()
+	if err := memory.Set(t.Context(), "a.las", lasFile(t, 300_000, 6, 4, "WKT")); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "copc-build-other", "empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	list := func() (paths []string) {
+		t.Helper()
+		err := filepath.WalkDir(dir, func(path string, _ fs.DirEntry, err error) error {
+			paths = append(paths, path)
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return paths
+	}
+	before := list()
+	full := errors.New("the disk is full")
+	for _, want := range []error{nil, full, context.Canceled} {
+		ctx, cancel := context.WithCancel(t.Context())
+		in := &countReads{Store: memory}
+		var writes, reads int64
+		temp := watchedTemp{zarr.NewLocalStore(dir), func() error {
+			if writes++; writes != 5 {
+				return nil
+			}
+			reads = in.n.Load()
+			if want == context.Canceled {
+				cancel()
+				return nil
+			}
+			return want
+		}}
+		err := build.Run(ctx, build.Options{Inputs: []copc.Input{{Store: in, Key: "a.las"}}, Temp: temp, MaxMemory: 4 << 20, Concurrency: 1}, &las.MemoryOutput{})
+		cancel()
+		if !errors.Is(err, want) || writes < 5 {
+			t.Errorf("a build that should end with %v: %v, after %d writes", want, err, writes)
+		}
+		if n := in.n.Load() - reads; want == context.Canceled && n > 1 {
+			t.Errorf("a cancelled build went on to read the input %d times", n)
+		}
+		if after := list(); !slices.Equal(after, before) {
+			t.Errorf("a build that ended with %v left %d files and directories more than before", err, len(after)-len(before))
+		}
 	}
 }
 

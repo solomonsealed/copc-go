@@ -314,9 +314,15 @@ func BenchmarkRasterize(b *testing.B) {
 	}
 }
 
-// TestMain runs rasterize alone when BenchmarkRasterize asks for it, and prints the
-// process's peak resident memory where Linux says it.
+// TestMain runs the command when a test asks for it, or rasterize alone when
+// BenchmarkRasterize does, and then prints the process's peak resident memory where Linux
+// says it.
 func TestMain(m *testing.M) {
+	if args := os.Getenv("COPC_ARGS"); args != "" {
+		os.Args = append([]string{"copc"}, strings.Split(args, "\n")...)
+		main()
+		os.Exit(0)
+	}
 	if args := os.Getenv("COPC_RASTERIZE_ARGS"); args != "" {
 		if err := runRasterize(context.Background(), strings.Split(args, "\n")); err != nil {
 			fmt.Fprintln(os.Stderr, err)
