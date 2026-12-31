@@ -642,26 +642,37 @@ func TestExtraByteModels(t *testing.T) {
 	}
 	// Columns of X, Y and Z take 12 bytes a point, and models count past 8 MiB.
 	models := v.ModelBytes() - 8<<20
+	var one uint64 // what a query with one decoder allocates
 	for _, c := range []struct {
 		concurrency int
 		limit       int64
-		ok          bool
+		decoders    uint64 // as many as the limit has room for
 	}{
-		{1, 400*12 + 100*1000 + models, true},
-		{1, 400*12 + 100*1000 + models - 1, false},
-		{4, 400*12 + 400*1000 + 4*models, true},
-		{4, 400*12 + 100*1000 + models, true},
-		{4, 400*12 + 100*1000 + models - 1, false},
+		{1, 400*12 + 100*1000 + models, 1},
+		{1, 400*12 + 100*1000 + models - 1, 0},
+		{4, 400*12 + 400*1000 + 4*models, 4},
+		{4, 400*12 + 100*1000 + models, 1},
+		{4, 400*12 + 100*1000 + models - 1, 0},
 	} {
 		f, err := copc.Open(ctx, storeWith(t, out.Data), "f", &copc.Options{MaxDecodedBytes: c.limit, Concurrency: c.concurrency})
 		if err != nil {
 			t.Fatal(err)
 		}
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
 		p, err := f.Query(ctx, copc.Query{Fields: las.XYZ})
-		if c.ok != (err == nil) || err == nil && p.Len() != 400 {
+		runtime.ReadMemStats(&after)
+		if (c.decoders > 0) != (err == nil) || err == nil && p.Len() != 400 {
 			t.Errorf("concurrency %d, limit %d: %v", c.concurrency, c.limit, err)
 		}
-		if !c.ok {
+		used := after.TotalAlloc - before.TotalAlloc
+		if one == 0 {
+			one = used
+		}
+		if used > c.decoders*one*3/2 && err == nil {
+			t.Errorf("concurrency %d, limit %d: allocated %d bytes, and one decoder takes %d", c.concurrency, c.limit, used, one)
+		}
+		if err != nil {
 			continue
 		}
 		n := 0
