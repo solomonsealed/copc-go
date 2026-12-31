@@ -217,16 +217,7 @@ func (f *File) readNodes(ctx context.Context, nodes []Entry, fields las.Field, o
 	if total > f.opts.MaxPoints {
 		return nil, fmt.Errorf("copc: %s: the query reaches %d points, more than the limit of %d", f.src.key, total, f.opts.MaxPoints)
 	}
-	// Each goroutine decodes a node's records at a time, into its part of the columns.
-	workers := uint64(min(f.opts.Concurrency, len(nodes)))
-	check := func() error {
-		return f.reader.checkMemory(fields, total, min(total, workers*largest), workers)
-	}
-	err := check()
-	for err != nil && workers > 1 && f.reader.models() > 0 {
-		workers-- // records with hundreds of extra bytes: fewer decoders can still fit
-		err = check()
-	}
+	workers, err := f.reader.decoders(fields, total, largest, len(nodes))
 	if err != nil {
 		return nil, err
 	}
@@ -238,7 +229,7 @@ func (f *File) readNodes(ctx context.Context, nodes []Entry, fields las.Field, o
 		return nil, fmt.Errorf("copc: %s: nodes hold points, and the header says there are none", f.src.key)
 	}
 	o := *opts
-	o.Concurrency = int(workers)
+	o.Concurrency = workers
 	err = readSpans(ctx, f.src, spans, &o, func() (*laz.Decoder, error) {
 		return laz.NewDecoder(f.reader.lazVLR, fields)
 	}, func(d *laz.Decoder, s span, chunk []byte) error {
