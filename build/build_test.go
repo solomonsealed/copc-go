@@ -2,6 +2,7 @@ package build_test
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -146,6 +147,51 @@ func TestExtraByteTuples(t *testing.T) {
 	}
 	if !bytes.Equal(vlrs[i].Data, record) {
 		t.Errorf("the description\n%v became\n%v", record, vlrs[i].Data)
+	}
+}
+
+// The points of a node are in order of GPS time, those without one (NaN) first. A NaN is
+// neither before nor after another time, and used to leave the others out of order.
+func TestOrderOfGPSTimes(t *testing.T) {
+	ctx := context.Background()
+	const n = 5000
+	rng := rand.New(rand.NewPCG(57, 0))
+	p := las.NewPoints(6, 0, las.All, n)
+	p.Scale = [3]float64{0.01, 0.01, 0.01}
+	for i := range n {
+		p.X[i], p.Y[i], p.Z[i] = rng.Int32N(100000), rng.Int32N(100000), rng.Int32N(500)
+		p.GPSTime[i] = float64(rng.IntN(300)) // many are equal
+		if rng.IntN(20) == 0 {
+			p.GPSTime[i] = math.NaN()
+		}
+	}
+	store := zarr.NewMemoryStore()
+	if err := store.Set(ctx, "a.las", writeLAS(t, p, "WKT")); err != nil {
+		t.Fatal(err)
+	}
+	out := &las.MemoryOutput{}
+	if err := build.Run(ctx, build.Options{Inputs: []copc.Input{{Store: store, Key: "a.las"}}, LeafPoints: 500}, out); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Set(ctx, "a.copc.laz", out.Data); err != nil {
+		t.Fatal(err)
+	}
+	r, err := copc.OpenLAZ(ctx, store, "a.copc.laz", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes, points := 0, 0
+	for p, err := range r.Chunks(ctx, las.GPSTime) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.IsSortedFunc(p.GPSTime, cmp.Compare[float64]) {
+			t.Errorf("node %d of %d points is not in order", nodes, p.Len())
+		}
+		nodes, points = nodes+1, points+p.Len()
+	}
+	if nodes < 5 || points != n {
+		t.Errorf("%d nodes with %d points", nodes, points)
 	}
 }
 

@@ -1,8 +1,8 @@
 # A COPC query in a Cloudflare Worker
 
 A Worker, in Go, that answers queries from an R2 bucket: only the hierarchy pages and
-node chunks a query reaches are read, and nodes decode one after another in the single
-thread a Worker has.
+node chunks a query reaches are read, up to six ranges at once, and nodes decode one
+after another in the single thread a Worker has.
 
 ```sh
 npm install

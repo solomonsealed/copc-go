@@ -309,6 +309,94 @@ func TestRetryAfterFailure(t *testing.T) {
 	}
 }
 
+// A Reader serves callers at the same time. One that waits for another's read gives up when
+// its own context ends, and one that gives up on its read leaves it to those that wait.
+func TestWaitForAnotherRead(t *testing.T) {
+	data, want := lazFile(t, 7, 100, []int{500}, []las.VLR{{UserID: "e", RecordID: 1, Data: []byte("evlr")}})
+	points := int64(binary.LittleEndian.Uint32(data[96:])) // the reads from here on are held
+	for _, c := range []struct {
+		name string
+		read func(context.Context, *copc.Reader) (int, error)
+		want int
+	}{
+		{"ChunkTable", func(ctx context.Context, r *copc.Reader) (int, error) {
+			chunks, err := r.ChunkTable(ctx)
+			return len(chunks), err
+		}, 5},
+		{"EVLRs", func(ctx context.Context, r *copc.Reader) (int, error) {
+			evlrs, err := r.EVLRs(ctx)
+			return len(evlrs), err
+		}, 1},
+		{"ReadAll", func(ctx context.Context, r *copc.Reader) (int, error) {
+			p, err := r.ReadAll(ctx, las.XYZ)
+			if err != nil {
+				return 0, err
+			}
+			return p.Len(), nil
+		}, want.Len()},
+	} {
+		gs := &gateStore{Store: storeWith(t, data), gate: make(chan struct{}), held: func(r zarr.ByteRange) bool { return r.Offset >= points }}
+		r, err := copc.OpenLAZ(t.Context(), gs, "f", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		type result struct {
+			n   int
+			err error
+		}
+		start := func(ctx context.Context) chan result {
+			done := make(chan result, 1)
+			go func() {
+				n, err := c.read(ctx, r)
+				done <- result{n, err}
+			}()
+			return done
+		}
+		// soon returns what a call gives, which must not take the gate to open.
+		soon := func(done chan result) result {
+			select {
+			case got := <-done:
+				return got
+			case <-time.After(5 * time.Second):
+				return result{err: errors.New("still waiting")}
+			}
+		}
+		reads := func(n int) { // waits until the store has been asked n times
+			for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+				gs.mu.Lock()
+				got := len(gs.reads)
+				gs.mu.Unlock()
+				if got >= n {
+					return
+				}
+			}
+			t.Errorf("%s: the store was asked fewer than %d times", c.name, n)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		first := start(ctx)
+		reads(1)
+		short, end := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		if got := soon(start(short)); !errors.Is(got.err, context.DeadlineExceeded) {
+			t.Errorf("%s with a deadline, while another reads: %d, %v", c.name, got.n, got.err)
+		}
+		end()
+		waiting := []chan result{start(t.Context()), start(t.Context())}
+		time.Sleep(20 * time.Millisecond) // for both to get there
+		cancel()
+		if got := soon(first); !errors.Is(got.err, context.Canceled) {
+			t.Errorf("%s, cancelled: %d, %v", c.name, got.n, got.err)
+		}
+		reads(2)
+		close(gs.gate)
+		for _, done := range waiting {
+			if got := soon(done); got.err != nil || got.n != c.want {
+				t.Errorf("%s, after another gave up: %d, %v, want %d", c.name, got.n, got.err, c.want)
+			}
+		}
+	}
+}
+
 // A limit on a read holds before the bytes come, not after: a file says where its chunk
 // table is, and a URL says how large the file is.
 func TestReadsStopAtTheirLimit(t *testing.T) {
@@ -1381,7 +1469,11 @@ func (s *gateStore) Get(ctx context.Context, key string, r zarr.ByteRange) ([]by
 		s.mu.Lock()
 		s.reads = append(s.reads, r)
 		s.mu.Unlock()
-		<-s.gate
+		select {
+		case <-s.gate:
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		}
 		s.mu.Lock()
 		err := s.fail
 		s.mu.Unlock()
