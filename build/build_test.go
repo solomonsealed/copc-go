@@ -3,6 +3,7 @@ package build_test
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -39,12 +40,14 @@ func lasFile(t testing.TB, n int, format uint8, seed uint64, wkt string) []byte 
 	return writeLAS(t, p, wkt)
 }
 
-// writeLAS returns a LAS 1.4 file of some points, with their scale and offset.
-func writeLAS(t testing.TB, p *las.Points, wkt string) []byte {
+// writeLAS returns a LAS 1.4 file of some points, with their scale and offset. vlrs
+// follow the WKT record.
+func writeLAS(t testing.TB, p *las.Points, wkt string, vlrs ...las.VLR) []byte {
 	t.Helper()
-	h := &las.Header{VersionMajor: 1, VersionMinor: 4, Format: p.Format, RecordLength: uint16(las.MinRecordLength(p.Format)), Scale: p.Scale, Offset: p.Offset, GlobalEncoding: las.EncodingWKT}
+	h := &las.Header{VersionMajor: 1, VersionMinor: 4, Format: p.Format, RecordLength: uint16(las.MinRecordLength(p.Format) + p.ExtraSize), Scale: p.Scale, Offset: p.Offset, GlobalEncoding: las.EncodingWKT}
 	out := &las.MemoryOutput{}
-	w, err := las.NewWriter(out, h, []las.VLR{{UserID: las.ProjectionUserID, RecordID: las.WKTRecordID, Data: append([]byte(wkt), 0)}}, nil)
+	vlrs = append([]las.VLR{{UserID: las.ProjectionUserID, RecordID: las.WKTRecordID, Data: append([]byte(wkt), 0)}}, vlrs...)
+	w, err := las.NewWriter(out, h, vlrs, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,6 +91,57 @@ func TestRunSmall(t *testing.T) {
 	}
 	if keys, _ := temp.List(ctx, ""); len(keys) != 0 {
 		t.Errorf("temporary keys left: %v", keys)
+	}
+}
+
+// The output describes extra bytes as the input does. Each value of a pair or a triple has
+// a no-data value, limits, a scale and an offset of its own.
+func TestExtraByteTuples(t *testing.T) {
+	ctx := context.Background()
+	var record []byte
+	for _, d := range []struct {
+		name   string
+		typ    byte
+		values int
+	}{{"normal", 24, 3}, {"beam", 19, 2}, {"range", 3, 1}} { // int16, float32, uint16
+		r := make([]byte, 192)
+		r[2], r[3] = d.typ, 31 // every option
+		copy(r[4:], d.name)
+		for i := range 15 {
+			if i%3 < d.values {
+				binary.LittleEndian.PutUint64(r[40+8*i:], math.Float64bits(float64(i+1)/8))
+			}
+		}
+		record = append(record, r...)
+	}
+	p := las.NewPoints(6, 3*2+2*4+2, las.All, 100)
+	p.Scale = [3]float64{0.01, 0.01, 0.01}
+	for i := range p.Len() {
+		p.X[i] = int32(i)
+	}
+	store := zarr.NewMemoryStore()
+	in := writeLAS(t, p, "WKT", las.VLR{UserID: las.SpecUserID, RecordID: las.ExtraBytesRecordID, Data: record})
+	if err := store.Set(ctx, "in.las", in); err != nil {
+		t.Fatal(err)
+	}
+	var out las.MemoryOutput
+	if err := build.Run(ctx, build.Options{Inputs: []copc.Input{{Store: store, Key: "in.las"}}}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Set(ctx, "out.copc.laz", out.Data); err != nil {
+		t.Fatal(err)
+	}
+	f, err := copc.Open(ctx, store, "out.copc.laz", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vlrs := f.VLRs()
+	i := slices.IndexFunc(vlrs, func(v las.VLR) bool { return v.Is(las.SpecUserID, las.ExtraBytesRecordID) })
+	if i < 0 {
+		t.Fatal("the output doesn't describe its extra bytes")
+	}
+	if !bytes.Equal(vlrs[i].Data, record) {
+		t.Errorf("the description\n%v became\n%v", record, vlrs[i].Data)
 	}
 }
 
