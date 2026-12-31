@@ -40,11 +40,18 @@ type Options struct {
 	// Concurrency is the number of chunks decoded at once. By default it is
 	// GOMAXPROCS, which is one in a Worker.
 	Concurrency int
+	// Requests is the number of requests that a query, or a batch of chunks, has under
+	// way at once, while the chunks that have come are decoded. By default it is
+	// Concurrency, and at least 6, the most that a Worker may wait for. With 1, each
+	// request waits for the one before it.
+	Requests int
 	// MergeGap merges two chunks into one request if at most this many bytes
 	// separate them: 1 MiB by default. A negative value disables merging.
 	MergeGap int64
 	// MaxRequestBytes limits a merged request: 16 MiB by default. A chunk larger
-	// than this is requested alone.
+	// than this is requested alone. The requests that are under way or not decoded yet
+	// hold up to four times this much together, twice if Concurrency is 1, or a chunk
+	// for each goroutine if that is more.
 	MaxRequestBytes int64
 }
 
@@ -58,6 +65,7 @@ const (
 	defaultMaxPoints       = 1 << 31
 	defaultMaxChunkPoints  = 1 << 26
 	defaultMaxDecodedBytes = 16 << 30
+	defaultMinRequests     = 6
 	defaultMergeGap        = 1 << 20
 	defaultMaxRequestBytes = 16 << 20
 )
@@ -97,6 +105,9 @@ func (o *Options) withDefaults() Options {
 	}
 	if c.Concurrency <= 0 {
 		c.Concurrency = runtime.GOMAXPROCS(0)
+	}
+	if c.Requests <= 0 {
+		c.Requests = max(c.Concurrency, defaultMinRequests)
 	}
 	if c.MergeGap == 0 {
 		c.MergeGap = defaultMergeGap
