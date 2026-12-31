@@ -82,7 +82,7 @@ func (f *File) Query(ctx context.Context, q Query) (*las.Points, error) {
 	if err != nil {
 		return nil, err
 	}
-	return f.filter(&q, p, fields)
+	return q.filter(p, fields)
 }
 
 // QueryChunks returns the points a query selects a few nodes at a time, in the order
@@ -127,7 +127,7 @@ func (f *File) QueryChunks(ctx context.Context, q Query) iter.Seq2[*las.Points, 
 				yield(nil, err)
 				return
 			}
-			if p, err = f.filter(&q, p, fields); err != nil {
+			if p, err = q.filter(p, fields); err != nil {
 				yield(nil, err)
 				return
 			}
@@ -156,7 +156,7 @@ func (q *Query) fields() (fields, decode las.Field) {
 // needed them. A node holds tens of thousands of points, so a small box selects few of those
 // that were decoded for it. They then move to columns of their own size: a caller that keeps
 // an answer does not keep the memory of all the others.
-func (f *File) filter(q *Query, p *las.Points, fields las.Field) (*las.Points, error) {
+func (q *Query) filter(p *las.Points, fields las.Field) (*las.Points, error) {
 	if !q.hasBounds() {
 		return p, nil
 	}
@@ -173,7 +173,8 @@ func (f *File) filter(q *Query, p *las.Points, fields las.Field) (*las.Points, e
 	if p.Len() >= len(mask)/2 {
 		return p, nil // a copy would take more memory than it frees
 	}
-	few := f.reader.newPoints(p.Fields, max(p.Len(), 1))
+	few := las.NewPoints(p.Format, p.ExtraSize, p.Fields, max(p.Len(), 1))
+	few.ExtraDims = p.ExtraDims
 	few.Resize(0) // so that a column without points is empty, and not nil
 	if err := few.AppendPoints(p); err != nil {
 		return nil, err

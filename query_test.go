@@ -1,6 +1,8 @@
 package copc_test
 
 import (
+	"encoding/binary"
+	"math"
 	"reflect"
 	"testing"
 
@@ -92,5 +94,20 @@ func TestAnswersOfTheirOwnSize(t *testing.T) {
 		if len(entries) > 0 {
 			t.Errorf("%s: %d nodes are left", c.name, len(entries))
 		}
+	}
+}
+
+// Bounds select no points of a file whose header has a scale that is not a number. That is
+// an answer, not an error.
+func TestQueryWithoutAScale(t *testing.T) {
+	data, _ := writeNodes(t, map[copc.Key]int{copc.RootKey: 100}, 0)
+	binary.LittleEndian.PutUint64(data[131:], math.Float64bits(math.NaN()))
+	f, err := copc.Open(t.Context(), storeWith(t, data), "f", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := copc.Query{Bounds: las.Bounds{MinX: 10, MinY: 10, MinZ: 0, MaxX: 90, MaxY: 90, MaxZ: 100}}
+	if p, err := f.Query(t.Context(), q); err != nil || p.Len() != 0 || !math.IsNaN(p.Scale[0]) {
+		t.Errorf("%v, %v", p, err)
 	}
 }
