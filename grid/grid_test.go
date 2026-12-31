@@ -3,6 +3,7 @@ package grid
 import (
 	"context"
 	"errors"
+	"image"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -109,6 +110,7 @@ func TestReach(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		want.hold(image.Rect(0, 0, want.Width, want.Height))
 		for range 20 {
 			// Half of a cell apart, so that distances meet the radius, or anywhere.
 			x := want.OriginX + res/2*float64(rng.IntN(2*want.Width+9)-4)
@@ -122,13 +124,56 @@ func TestReach(t *testing.T) {
 				for i, cx := range want.centerX {
 					dx, dy := cx-x, cy-y
 					if math.Sqrt(float64(dx*dx)+float64(dy*dy)) < want.radius {
-						want.update(i, j, v)
+						want.update(want.index(i, j), v)
 					}
 				}
 			}
 		}
+		g.hold(want.held)
 		if !slices.Equal(g.Count, want.Count) || !slices.Equal(g.Min, want.Min) || !slices.Equal(g.Max, want.Max) || !slices.Equal(g.means, want.means) {
 			t.Fatalf("resolution %v, radius %v, frame %+v: counts %v, want %v", res, g.radius, g.Frame, g.Count, want.Count)
+		}
+	}
+}
+
+// A grid's slices grow with its points, and give what those of the whole frame would. They
+// hold at most four cells for each one in the block that its points come close to.
+func TestGrowingGrid(t *testing.T) {
+	rng := rand.New(rand.NewPCG(73, 0))
+	for range 300 {
+		spec := Spec{
+			Resolution: 0.7,
+			Bin:        rng.IntN(3) == 0,
+			Radius:     []float64{0, 0.3, 4.1}[rng.IntN(3)], // 0 is the default
+			Stats:      [][]Stat{nil, {Min, Mean}, {Max, Count}}[rng.IntN(3)],
+			Frame:      &Frame{OriginX: -7.3, OriginY: 5e6 + 0.1, Width: 1 + rng.IntN(300), Height: 1 + rng.IntN(300)},
+		}
+		g, err := New(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := New(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		whole := image.Rect(0, 0, want.Width, want.Height)
+		want.hold(whole)
+		// The points wander off from anywhere, and out of the frame.
+		x, y := rng.Float64()*float64(g.Width), rng.Float64()*float64(g.Height)
+		step := 5 * rng.Float64()
+		for range 500 {
+			x, y = x+step*rng.NormFloat64(), y+step*rng.NormFloat64()
+			v := rng.NormFloat64()
+			g.addPoint(g.OriginX+0.7*x, g.OriginY+0.7*y, v)
+			want.addPoint(g.OriginX+0.7*x, g.OriginY+0.7*y, v)
+			if len(g.Count)/4 > g.reached.Dx()*g.reached.Dy() {
+				t.Fatalf("%+v: %d cells for points in a block of %v", g.Frame, len(g.Count), g.reached)
+			}
+		}
+		g.Finish()
+		want.Finish()
+		if !slices.Equal(g.Count, want.Count) || !sameBits(g.Min, want.Min) || !sameBits(g.Max, want.Max) || !sameBits(g.Mean, want.Mean) {
+			t.Fatalf("%+v: the grid differs from one of the whole frame", spec)
 		}
 	}
 }

@@ -25,6 +25,7 @@ open. Plan: "copc-go: pure-Go LAS, LAZ and COPC", in Notion.
 | 2026-12-18 | Writers order each axis's header bounds after scaling, and builds order a header's | With a negative scale, LASzip and laspy store the raw minimum's coordinate as the maximum, an inverted box. Go's header then differs from theirs; no corpus file has a negative scale |
 | 2026-12-18 | A grid's cells take at most `Spec.MaxBytes`, 4 GiB by default, and `copc rasterize -max-bytes` | A frame covers every point, and one stray point made it 14 TiB (#44). Go can't recover from failing to allocate, so the size is checked first. 4 GiB is about 150 million cells of every statistic, 12,000 by 12,000 |
 | 2026-12-30 | The models of each decoder count against `MaxDecodedBytes` past 8 MiB, and a LASzip record whose items make up no point format is still read | A record can list one item thousands of times: 27 KB took 490 MB (#60). A point format's models take up to 4.7 MB, so any limit reads ordinary files as before. lazrs reads the odd records, and the limit bounds them |
+| 2026-12-31 | `copc rasterize` fills a grid on the header's frame in the pass that finds the points' own, and keeps it if the two are the same. Until it is finished, a `Grid` holds only the cells around its points | A second pass takes 40% of the command's time, and the header is right in 488 of the corpus's 490 files with points (#73). A wrong one can ask for gigabytes where the points need megabytes. Growing keeps that to four times what they need, and costs no time that can be measured |
 
 ## The golaz gate
 
