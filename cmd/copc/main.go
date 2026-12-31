@@ -314,6 +314,9 @@ func runTranslate(ctx context.Context, args []string) error {
 	if dir == "" {
 		dir = filepath.Dir(output)
 	}
+	// From here on there are files to remove, whatever ends the command.
+	ctx, end := untilSignal(ctx)
+	defer end()
 	tmp, err := os.MkdirTemp(dir, ".copc-build-")
 	if err != nil {
 		return err
