@@ -33,13 +33,16 @@ const (
 	ExtraFloat64
 )
 
+// elements returns how many values a type has: 2 for a pair and 3 for a triple.
+func (t ExtraType) elements() int { return (int(t)-1)/10 + 1 }
+
 // Size returns the size of a value in bytes, tuples included, or 0 for undocumented
 // bytes, whose descriptor knows their size, and for unknown types.
 func (t ExtraType) Size() int {
 	if t == ExtraUndocumented || t > 30 {
 		return 0
 	}
-	elements := (int(t)-1)/10 + 1
+	elements := t.elements()
 	switch (t-1)%10 + 1 {
 	case ExtraUint8, ExtraInt8:
 		return elements
@@ -68,12 +71,22 @@ type ExtraDim struct {
 	Name        string
 	Description string
 	// NoData, Min and Max hold the raw bytes of a value of the type: they are
-	// integers or floats by the type, in eight little-endian bytes.
+	// integers or floats by the type, in eight little-endian bytes. In a pair or a
+	// triple, they, Scale and Offset are the first value's.
 	NoData, Min, Max [8]byte
 	Scale, Offset    float64
+	// Rest holds the same for the second and third values of a pair or a triple.
+	Rest [2]ExtraElement
 	// Start is the dimension's byte offset in a point's extra bytes, and Size
 	// its length.
 	Start, Size int
+}
+
+// ExtraElement describes the second or third value of a pair or a triple, as the fields
+// of the same names in ExtraDim describe the first.
+type ExtraElement struct {
+	NoData, Min, Max [8]byte
+	Scale, Offset    float64
 }
 
 // ParseExtraBytes parses the record that describes extra bytes.
@@ -102,6 +115,14 @@ func ParseExtraBytes(data []byte) ([]ExtraDim, error) {
 		} else if e.Size = e.Type.Size(); e.Size == 0 {
 			return nil, fmt.Errorf("las: extra bytes %q have unknown data type %d", e.Name, d[2])
 		}
+		for k := range e.Type.elements() - 1 {
+			r, at := &e.Rest[k], 8*(k+1)
+			copy(r.NoData[:], d[40+at:])
+			copy(r.Min[:], d[64+at:])
+			copy(r.Max[:], d[88+at:])
+			r.Scale = math.Float64frombits(binary.LittleEndian.Uint64(d[112+at:]))
+			r.Offset = math.Float64frombits(binary.LittleEndian.Uint64(d[136+at:]))
+		}
 		start += e.Size
 		dims = append(dims, e)
 	}
@@ -121,6 +142,14 @@ func MarshalExtraBytes(dims []ExtraDim) []byte {
 		copy(d[88:96], e.Max[:])
 		binary.LittleEndian.PutUint64(d[112:], math.Float64bits(e.Scale))
 		binary.LittleEndian.PutUint64(d[136:], math.Float64bits(e.Offset))
+		for k, r := range e.Rest {
+			at := 8 * (k + 1)
+			copy(d[40+at:], r.NoData[:])
+			copy(d[64+at:], r.Min[:])
+			copy(d[88+at:], r.Max[:])
+			binary.LittleEndian.PutUint64(d[112+at:], math.Float64bits(r.Scale))
+			binary.LittleEndian.PutUint64(d[136+at:], math.Float64bits(r.Offset))
+		}
 		copy(d[160:192], e.Description)
 		data = append(data, d...)
 	}
