@@ -44,7 +44,11 @@ func (f *File) Validate(ctx context.Context, deep bool) (*Report, error) {
 	if h.HeaderSize != las.HeaderSize14 {
 		r.errorf("a header of %d bytes", h.HeaderSize)
 	}
-	if f.CRS() == "" {
+	evlrs, err := f.EVLRs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if f.CRS() == "" && las.WKT(evlrs) == "" {
 		r.errorf("no WKT record")
 	}
 	v := f.reader.lazVLR
@@ -63,10 +67,6 @@ func (f *File) Validate(ctx context.Context, deep bool) (*Report, error) {
 		r.errorf("the header's bounds %+v are outside the root's cube", b)
 	}
 
-	evlrs, err := f.EVLRs(ctx)
-	if err != nil {
-		return nil, err
-	}
 	hierarchy := false
 	for _, e := range evlrs {
 		hierarchy = hierarchy || e.Is(InfoUserID, HierarchyRecordID)

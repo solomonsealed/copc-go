@@ -71,7 +71,7 @@ f, err := copc.Open(ctx, st, "autzen-classified.copc.laz", nil)
 
 f.Header() // las.Header: format, scales, offsets, bounds, counts
 f.Info()   // centre, half-size, spacing, GPS time range
-f.CRS()    // the WKT, for geozarr-go's ParseWKT
+f.CRS()    // the VLRs' WKT, for geozarr-go's ParseWKT; f.WKT(ctx) looks in the EVLRs too
 
 pts, err := f.Query(ctx, copc.Query{
 	Bounds:     las.Bounds{MinX: 637000, MinY: 851000, MaxX: 638000, MaxY: 852000, MinZ: -1e9, MaxZ: 1e9},

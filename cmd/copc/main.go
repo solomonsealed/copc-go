@@ -11,6 +11,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/csv"
 	"errors"
@@ -128,7 +129,7 @@ func runInfo(ctx context.Context, args []string) error {
 	for _, d := range r.ExtraDims() {
 		fmt.Printf("extra dimension %q: type %d, %d bytes at %d\n", d.Name, d.Type, d.Size, d.Start)
 	}
-	if wkt := r.CRS(); wkt != "" {
+	if wkt := cmp.Or(r.CRS(), las.WKT(evlrs)); wkt != "" {
 		fmt.Printf("WKT: %s\n", wkt)
 	}
 	f, err := copc.Open(ctx, st, key, nil)

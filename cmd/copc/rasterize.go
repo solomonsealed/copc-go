@@ -49,8 +49,9 @@ func runRasterize(ctx context.Context, args []string) error {
 	// The points come twice, a batch at a time: first to find the grid's frame, then
 	// into the grid. So memory holds the grid and a few batches, not every point.
 	var points func(fields las.Field) iter.Seq2[*las.Points, error]
-	crs := *wkt
+	var r *copc.Reader
 	if f, err := copc.Open(ctx, st, key, nil); err == nil {
+		r = f.Reader()
 		q := copc.Query{Resolution: *queryRes}
 		if *boundsArg != "" {
 			if q.Bounds, err = parseBounds(*boundsArg); err != nil {
@@ -61,20 +62,19 @@ func runRasterize(ctx context.Context, args []string) error {
 			q.Fields = fields
 			return f.QueryChunks(ctx, q)
 		}
-		if crs == "" {
-			crs = f.CRS()
-		}
 	} else {
 		if *boundsArg != "" || *queryRes != 0 {
 			return fmt.Errorf("-bounds and -query-resolution need a COPC file: %w", err)
 		}
-		r, err := copc.OpenLAZ(ctx, st, key, nil)
-		if err != nil {
+		if r, err = copc.OpenLAZ(ctx, st, key, nil); err != nil {
 			return err
 		}
 		points = func(fields las.Field) iter.Seq2[*las.Points, error] { return r.Chunks(ctx, fields) }
-		if crs == "" {
-			crs = r.CRS()
+	}
+	crs := *wkt
+	if crs == "" {
+		if crs, err = r.WKT(ctx); err != nil {
+			return fmt.Errorf("can't look for a WKT record: %w: set -wkt", err)
 		}
 	}
 	spec := grid.Spec{Resolution: *resolution, Radius: *radius, Bin: *bin, MaxBytes: *maxBytes}

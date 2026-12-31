@@ -655,6 +655,111 @@ func TestChunkCountLimit(t *testing.T) {
 	}
 }
 
+// LAS 1.4 lets the WKT record be an EVLR, after the points. WKT finds it there without
+// reading the other EVLRs' data, which can be gigabytes of waveforms.
+func TestWKTInEVLR(t *testing.T) {
+	ctx := context.Background()
+	record := func(wkt string) las.VLR {
+		return las.VLR{UserID: las.ProjectionUserID, RecordID: las.WKTRecordID, Data: []byte(wkt + "\x00")}
+	}
+	waves := las.VLR{UserID: las.SpecUserID, RecordID: 65535, Data: make([]byte, 1<<20)}
+	for _, c := range []struct {
+		name        string
+		vlrs, evlrs []las.VLR
+		change      func(file []byte) []byte
+		crs, wkt    string // what CRS and WKT return
+		requests    int64  // of WKT
+		fails       bool
+	}{
+		{name: "in a VLR", vlrs: []las.VLR{record("a")}, evlrs: []las.VLR{waves}, crs: "a", wkt: "a"},
+		{name: "in an EVLR", evlrs: []las.VLR{record("b")}, wkt: "b", requests: 2},
+		{name: "after waveforms", evlrs: []las.VLR{waves, record("b")}, wkt: "b", requests: 3},
+		{name: "in both", vlrs: []las.VLR{record("a")}, evlrs: []las.VLR{record("b")}, crs: "a", wkt: "a"},
+		{name: "in neither", evlrs: []las.VLR{waves}, requests: 1},
+		{name: "without EVLRs"},
+		{name: "fewer EVLRs than the header says", evlrs: []las.VLR{waves}, requests: 2, change: func(file []byte) []byte {
+			file[243] = 5
+			return file
+		}},
+		{name: "cut short", evlrs: []las.VLR{record("b")}, requests: 2, fails: true, change: func(file []byte) []byte {
+			return file[:len(file)-1]
+		}},
+		{name: "past the end", evlrs: []las.VLR{record("b")}, requests: 1, fails: true, change: func(file []byte) []byte {
+			file[238]++ // of the first EVLR's offset
+			return file
+		}},
+		{name: "more EVLRs than anybody writes", evlrs: append(make([]las.VLR, 2000), record("b")), requests: 1000, fails: true},
+	} {
+		out := &las.MemoryOutput{}
+		w, err := las.NewWriter(out, header(6), c.vlrs, c.evlrs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.WritePoints(las.NewPoints(6, 0, las.All, 10)); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if c.change != nil {
+			out.Data = c.change(out.Data)
+		}
+		st := &countStore{Store: storeWith(t, out.Data)}
+		r, err := copc.OpenLAZ(ctx, st, "f", nil)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		requests, read := st.requests.Load(), st.bytes.Load()
+		wkt, err := r.WKT(ctx)
+		if r.CRS() != c.crs || wkt != c.wkt || (err != nil) != c.fails {
+			t.Errorf("%s: CRS %q, and WKT %q, %v", c.name, r.CRS(), wkt, err)
+		}
+		if n := st.requests.Load() - requests; n != c.requests {
+			t.Errorf("%s: %d requests, want %d", c.name, n, c.requests)
+		}
+		if n := st.bytes.Load() - read; n > 60*c.requests {
+			t.Errorf("%s: read %d bytes in %d requests", c.name, n, c.requests)
+		}
+	}
+}
+
+// A writer that revises the coordinate reference system of a file marks the VLR as
+// superseded and appends the new one as an EVLR. The file is as good a COPC file as before.
+func TestValidateWKTInEVLR(t *testing.T) {
+	ctx := context.Background()
+	vlrs := []las.VLR{{UserID: las.ProjectionUserID, RecordID: las.WKTRecordID, Data: []byte("old\x00")}}
+	evlrs := []las.VLR{{UserID: las.ProjectionUserID, RecordID: las.WKTRecordID, Data: []byte("new\x00")}}
+	for _, c := range []struct {
+		evlrs []las.VLR
+		wkt   string
+		want  []string
+	}{{evlrs, "new", nil}, {nil, "", []string{"no WKT record"}}} {
+		out := &las.MemoryOutput{}
+		w, err := copc.NewWriter(out, header(6), copc.Info{CenterX: 50, CenterY: 50, CenterZ: 50, HalfSize: 50, Spacing: 1}, &copc.WriterOptions{VLRs: vlrs, EVLRs: c.evlrs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.WriteNode(copc.RootKey, make([]byte, 30), 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		superseded, _ := las.AppendVLR(nil, las.VLR{UserID: las.SpecUserID, RecordID: 7, Data: vlrs[0].Data})
+		copy(out.Data[bytes.Index(out.Data, []byte(las.ProjectionUserID))-2:], superseded)
+		f, err := copc.Open(ctx, storeWith(t, out.Data), "f", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if wkt, err := f.WKT(ctx); err != nil || wkt != c.wkt || f.CRS() != "" {
+			t.Errorf("WKT %q, %v, and CRS %q", wkt, err, f.CRS())
+		}
+		if rep, err := f.Validate(ctx, true); err != nil || !slices.Equal(rep.Errors, c.want) {
+			t.Errorf("with WKT %q: %v, %+v", c.wkt, err, rep)
+		}
+	}
+}
+
 func TestCancel(t *testing.T) {
 	data, _ := lazFile(t, 7, 100, []int{5000}, nil)
 	ctx, cancel := context.WithCancel(context.Background())
