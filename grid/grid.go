@@ -201,16 +201,16 @@ func checkSize(spec Spec, f Frame, perCell, grids int64) error {
 	if limit <= 0 {
 		limit = DefaultMaxBytes
 	}
-	cells := int64(f.Width) * int64(f.Height) // under 1<<62, from two positive ints
-	var centres int64
+	// In float64, since a Spec's Frame can have more cells than an int64 holds. That is
+	// exact up to 2^53 bytes, more than any computer has.
+	w, h := float64(f.Width), float64(f.Height)
+	need := w * h * float64(perCell)
 	if !spec.Bin {
-		centres = grids * 8 * (int64(f.Width) + int64(f.Height))
+		need += float64(grids) * 8 * (w + h)
 	}
-	// cells*perCell + centres > limit, without overflowing.
-	if cells <= (limit-centres)/perCell && centres <= limit {
+	if need <= float64(limit) {
 		return nil
 	}
-	need := float64(cells)*float64(perCell) + float64(centres)
 	return fmt.Errorf("%w: %d by %d cells of %v from (%v, %v) to (%v, %v) would take %s, and the limit is %s",
 		ErrTooLarge, f.Width, f.Height, f.Resolution, f.OriginX, f.OriginY,
 		f.OriginX+float64(f.Width)*f.Resolution, f.OriginY+float64(f.Height)*f.Resolution,
