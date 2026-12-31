@@ -112,35 +112,57 @@ func (f *File) page(ctx context.Context, offset uint64, size int64) (map[Key]Ent
 		if l.err == nil {
 			return l.page, nil
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		// A read that a caller gave up on may still work for this one.
-		if !errors.Is(l.err, context.Canceled) && !errors.Is(l.err, context.DeadlineExceeded) || ctx.Err() != nil {
+		if !errors.Is(l.err, context.Canceled) && !errors.Is(l.err, context.DeadlineExceeded) {
 			return nil, l.err
 		}
 	}
+	if err := f.room(size); err != nil {
+		f.pagesMu.Unlock()
+		return nil, err
+	}
+	l := f.reserve(offset, size)
+	f.pagesMu.Unlock()
+	page, err := f.loadPage(ctx, offset, size)
+	f.finish(offset, l, page, err)
+	return page, err
+}
+
+// room returns an error if a limit leaves no room for another page. The caller holds
+// pagesMu.
+func (f *File) room(size int64) error {
 	// Pages can overlap in a file, so its size says nothing about how much they hold.
 	if len(f.pages) >= f.opts.MaxHierarchyPages {
-		f.pagesMu.Unlock()
-		return nil, fmt.Errorf("copc: %s: more than the limit of %d hierarchy pages", f.src.key, f.opts.MaxHierarchyPages)
+		return fmt.Errorf("copc: %s: more than the limit of %d hierarchy pages", f.src.key, f.opts.MaxHierarchyPages)
 	}
 	if f.pageBytes+size > f.opts.MaxHierarchyBytes {
-		f.pagesMu.Unlock()
-		return nil, fmt.Errorf("copc: %s: more than the limit of %d bytes of hierarchy pages", f.src.key, f.opts.MaxHierarchyBytes)
+		return fmt.Errorf("copc: %s: more than the limit of %d bytes of hierarchy pages", f.src.key, f.opts.MaxHierarchyBytes)
 	}
+	return nil
+}
+
+// reserve takes the place of a page before it is read. The caller holds pagesMu.
+func (f *File) reserve(offset uint64, size int64) *pageLoad {
 	l := &pageLoad{size: size, done: make(chan struct{})}
 	f.pages[offset] = l
 	f.pageBytes += size
-	f.pagesMu.Unlock()
+	return l
+}
 
-	l.page, l.err = f.loadPage(ctx, offset, size)
-	if l.err != nil {
+// finish hands a page, or the error in its place, to those that wait for it.
+func (f *File) finish(offset uint64, l *pageLoad, page map[Key]Entry, err error) {
+	l.page, l.err = page, err
+	if err != nil {
 		// A failure is not kept: it may be the network's, and gone on the next try.
 		f.pagesMu.Lock()
 		delete(f.pages, offset)
-		f.pageBytes -= size
+		f.pageBytes -= l.size
 		f.pagesMu.Unlock()
 	}
 	close(l.done)
-	return l.page, l.err
 }
 
 func (f *File) loadPage(ctx context.Context, offset uint64, size int64) (map[Key]Entry, error) {
@@ -155,16 +177,110 @@ func (f *File) loadPage(ctx context.Context, offset uint64, size int64) (map[Key
 	return page, nil
 }
 
-// visit walks the hierarchy below an entry, loading child pages as it reaches
-// them, and calls fn for each entry that holds data or is empty. keep prunes: a
-// key it refuses is not visited, nor is anything below it.
-func (f *File) visit(ctx context.Context, page map[Key]Entry, e Entry, keep func(Key) bool, fn func(Entry) error) error {
+// pageGap is Options.MergeGap for hierarchy pages, unless that is less. A page takes a few
+// KB, and those of a large file many MB together, so a query must not read all that lies
+// between the few it needs. As much as this takes no longer than a page alone.
+const pageGap = 16 << 10
+
+// loadPages loads the pages that links point to with as few requests as pageGap allows, and
+// these at once. It leaves out those that are loaded or on their way, and what follows a
+// link that page would refuse. It reports whether all it read is well. If not, page is left
+// to try again, one page at a time, and to say what is wrong.
+func (f *File) loadPages(ctx context.Context, links []Entry) bool {
+	var spans []span
+	var loads []*pageLoad
+	f.pagesMu.Lock()
+	for _, e := range links {
+		size := int64(e.Size)
+		if _, ok := f.pages[e.Offset]; ok {
+			continue
+		}
+		if size > f.opts.MaxPageBytes || e.Offset > uint64(math.MaxInt64-size) || f.room(size) != nil {
+			break
+		}
+		spans = append(spans, span{offset: int64(e.Offset), size: size, index: len(loads)})
+		loads = append(loads, f.reserve(e.Offset, size))
+	}
+	f.pagesMu.Unlock()
+	o := f.opts
+	o.MergeGap = min(o.MergeGap, pageGap)
+	err := readSpans(ctx, f.src, spans, &o, func() (struct{}, error) { return struct{}{}, nil }, func(_ struct{}, s span, data []byte) error {
+		page, err := parsePage(data)
+		if err != nil {
+			return err
+		}
+		f.finish(uint64(s.offset), loads[s.index], page, nil)
+		return nil
+	})
+	if err == nil {
+		return true
+	}
+	for _, s := range spans {
+		select {
+		case <-loads[s.index].done:
+		default:
+			f.finish(uint64(s.offset), loads[s.index], nil, context.Canceled) // for others to try again
+		}
+	}
+	return false
+}
+
+// loaded returns the page that a link points to, or nil if it is not loaded. known says
+// whether it is loaded or on its way.
+func (f *File) loaded(link Entry) (page map[Key]Entry, known bool) {
+	f.pagesMu.Lock()
+	l, known := f.pages[link.Offset]
+	f.pagesMu.Unlock()
+	if !known {
+		return nil, false
+	}
+	select {
+	case <-l.done:
+		return l.page, true
+	default:
+		return nil, true
+	}
+}
+
+// walk goes through the hierarchy below an entry, and calls fn for each entry that holds
+// data or is empty. keep prunes: a key it refuses is not visited, nor is anything below it.
+//
+// When it gets to a page that is not loaded, it looks ahead for the others that it will
+// need, as far as the loaded ones show them, and loads them together: so it waits for the
+// network once for each level of pages, and not once for each page.
+func (f *File) walk(ctx context.Context, page map[Key]Entry, e Entry, keep func(Key) bool, fn func(Entry) error) error {
+	together := true
+	return f.visit(ctx, page, e, keep, func(link Entry) (map[Key]Entry, error) {
+		if _, known := f.loaded(link); together && !known {
+			var links []Entry
+			// Whatever is wrong here is so for the walk too, which gets to it later.
+			f.visit(ctx, page, e, keep, func(link Entry) (map[Key]Entry, error) {
+				child, known := f.loaded(link)
+				if !known {
+					links = append(links, link)
+				}
+				return child, nil
+			}, func(Entry) error { return nil })
+			if len(links) > 1 {
+				together = f.loadPages(ctx, links)
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		return f.page(ctx, link.Offset, int64(link.Size))
+	}, fn)
+}
+
+// visit is walk with follow to get the page that a link points to. Where that is nil, it
+// goes on without the page.
+func (f *File) visit(ctx context.Context, page map[Key]Entry, e Entry, keep func(Key) bool, follow func(link Entry) (map[Key]Entry, error), fn func(Entry) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if e.PointCount < 0 {
-		child, err := f.page(ctx, e.Offset, int64(e.Size))
-		if err != nil {
+		child, err := follow(e)
+		if err != nil || child == nil {
 			return err
 		}
 		root, ok := child[e.Key]
@@ -174,7 +290,7 @@ func (f *File) visit(ctx context.Context, page map[Key]Entry, e Entry, keep func
 		if root.PointCount < 0 {
 			return fmt.Errorf("copc: %s: hierarchy page of %d-%d-%d-%d points to another for the same node", f.src.key, e.Key.Level, e.Key.X, e.Key.Y, e.Key.Z)
 		}
-		return f.visit(ctx, child, root, keep, fn)
+		return f.visit(ctx, child, root, keep, follow, fn)
 	}
 	if err := fn(e); err != nil {
 		return err
@@ -188,7 +304,7 @@ func (f *File) visit(ctx context.Context, page map[Key]Entry, e Entry, keep func
 			continue
 		}
 		if c, ok := page[k]; ok {
-			if err := f.visit(ctx, page, c, keep, fn); err != nil {
+			if err := f.visit(ctx, page, c, keep, follow, fn); err != nil {
 				return err
 			}
 		}
@@ -197,13 +313,13 @@ func (f *File) visit(ctx context.Context, page map[Key]Entry, e Entry, keep func
 }
 
 // Walk calls fn for every entry of the hierarchy that holds a node, loading all
-// its pages.
+// its pages, many at a time.
 func (f *File) Walk(ctx context.Context, fn func(Entry) error) error {
 	root, entry, err := f.rootEntry(ctx)
 	if err != nil {
 		return err
 	}
-	return f.visit(ctx, root, entry, func(Key) bool { return true }, fn)
+	return f.walk(ctx, root, entry, func(Key) bool { return true }, fn)
 }
 
 // rootEntry returns the root page and its entry for the root node.
