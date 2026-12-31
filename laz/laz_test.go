@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -345,6 +346,64 @@ type chunkSeed struct {
 	format, extra, version uint8
 	n                      uint16
 	chunk                  []byte
+}
+
+// ModelBytes is what a decoder's models take once random records have reached all their
+// contexts, or up to a quarter more. These three formats have every type of item.
+func TestModelBytes(t *testing.T) {
+	heap := func() int64 {
+		var m runtime.MemStats
+		runtime.GC()
+		runtime.GC()
+		runtime.ReadMemStats(&m)
+		return int64(m.HeapAlloc)
+	}
+	const n = 5000
+	for _, format := range []uint8{5, 7, 10} {
+		for _, version := range []uint16{2, 3, 4} {
+			if las.IsExtended(format) != (version > 2) {
+				continue
+			}
+			for _, extra := range []int{0, 100} {
+				v, err := laz.NewVLR(format, extra, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i := range v.Items {
+					if v.Items[i].Type != laz.ItemWavePacket13 {
+						v.Items[i].Version = version
+					}
+				}
+				enc, err := laz.NewEncoder(v)
+				if err != nil {
+					t.Fatal(err)
+				}
+				chunk, err := enc.EncodeRecords(nil, records(format, extra, n, 1), n)
+				if err != nil {
+					t.Fatal(err)
+				}
+				dst := make([]byte, n*v.RecordLength())
+				before := heap()
+				dec, err := laz.NewDecoder(v, las.All)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := dec.DecodeRecords(dst, chunk, n); err != nil {
+					t.Fatal(err)
+				}
+				used := heap() - before
+				if las.IsExtended(format) {
+					used -= int64(len(chunk)) // a decoder keeps the layers of its last chunk
+				}
+				if most := v.ModelBytes(); used > most || used < most*4/5 {
+					t.Errorf("format %d, version %d, %d extra bytes: models take %d bytes, and ModelBytes is %d", format, version, extra, used, most)
+				}
+				runtime.KeepAlive(dec)
+				runtime.KeepAlive(dst)
+				runtime.KeepAlive(chunk)
+			}
+		}
+	}
 }
 
 // corpusChunks returns the first chunks of the corpus's files, for the fuzzers.

@@ -83,6 +83,41 @@ func (v *VLR) RecordLength() int {
 	return n
 }
 
+// ModelBytes returns about how much memory the models of one decoder can take. Every
+// item has its own, and a LASzip record can list thousands of items, so a small file can
+// ask for gigabytes. The items of a point format take at most 5 MB, and each extra byte
+// adds 2.8 KB in formats 0 to 5 and 11.4 KB in formats 6 to 10.
+func (v *VLR) ModelBytes() int64 {
+	var n int64
+	for _, it := range v.Items {
+		// As measured with every context in use, which in formats 6 to 10 means those of
+		// four scanner channels.
+		switch it.Type {
+		case ItemPoint10:
+			n += 2_500_000
+		case ItemGPSTime11:
+			n += 90_000
+		case ItemRGB12:
+			n += 20_000
+		case ItemWavePacket13:
+			n += 320_000
+		case ItemByte:
+			n += 2_820 * int64(it.Size)
+		case ItemPoint14:
+			n += 3_400_000
+		case ItemRGB14:
+			n += 90_000
+		case ItemRGBNIR14:
+			n += 120_000
+		case ItemWavePacket14:
+			n += 1_250_000
+		case ItemByte14:
+			n += 11_400 * int64(it.Size)
+		}
+	}
+	return n
+}
+
 // ParseVLR parses the data of a LASzip record, refusing what LASzip refuses.
 func ParseVLR(data []byte) (*VLR, error) {
 	lz := codec.NewLASzip()

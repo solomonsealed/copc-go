@@ -38,8 +38,8 @@ A Worker has 128 MB for the module, Go and JavaScript together. Go can't recover
 running out of it, and WebAssembly never gives memory back once it has taken it. So the
 Worker sets every limit of `copc.Options`, and refuses a query before decoding anything if
 it would pass them: `MAX_POINTS`, 5 million by default, and `MAX_DECODED_BYTES`, 32 MiB of
-columns and records. Past 32 MiB, Go collects garbage sooner than it would by default. And
-`worker.mjs` has queries take turns.
+columns, records and the decompressor's models past 8 MiB. Past 32 MiB, Go collects garbage
+sooner than it would by default. And `worker.mjs` has queries take turns.
 
 Measured locally, where `memory_bytes` is what Go has taken from the Worker:
 

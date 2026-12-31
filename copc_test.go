@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -546,6 +547,138 @@ func TestQueryDecodedBytes(t *testing.T) {
 			t.Errorf("concurrency %d, limit %d: %d points", c.concurrency, c.limit, p.Len())
 		case !c.ok && err == nil:
 			t.Errorf("concurrency %d: a limit of %d passed", c.concurrency, c.limit)
+		}
+	}
+}
+
+// A LASzip record can list one item thousands of times, and a decoder has models for each:
+// 98 MB of them for this file of 6 KB. No writer makes such a record.
+func TestModelsLimit(t *testing.T) {
+	ctx := context.Background()
+	v, err := laz.NewVLR(6, 0, laz.VariableChunkSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc, err := laz.NewEncoder(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Four points, one in each scanner channel: a channel has models of its own.
+	records := make([]byte, 4*30)
+	for i := range 4 {
+		records[i*30+15] = byte(i) << 4
+	}
+	chunk, err := enc.EncodeRecords(nil, records, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv := &las.Inventory{Format: 6}
+	inv.AddRecords(records, 4, 30)
+	for _, items := range []int{1, 60} {
+		// A chunk is the first point, the count, the sizes of the nine layers, and them.
+		h, many := header(6), *v
+		h.RecordLength *= uint16(items)
+		many.Items = slices.Repeat(v.Items, items)
+		out := &las.MemoryOutput{}
+		w, err := laz.NewWriter(out, h, nil, &laz.WriterOptions{VLR: &many})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.WriteChunk(slices.Concat(bytes.Repeat(chunk[:30], items), chunk[30:34],
+			bytes.Repeat(chunk[34:70], items), bytes.Repeat(chunk[70:], items)), inv); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range []struct {
+			limit int64
+			ok    bool
+		}{
+			{16 << 20, items == 1},
+			{1 << 30, true}, // lazrs reads such a file too
+		} {
+			r, err := copc.OpenLAZ(ctx, storeWith(t, out.Data), "f", &copc.Options{MaxDecodedBytes: c.limit})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			p, err := r.ReadAll(ctx, las.XYZ)
+			runtime.ReadMemStats(&after)
+			if c.ok != (err == nil) || err == nil && p.Len() != 4 {
+				t.Errorf("%d items, limit %d: %v", items, c.limit, err)
+			}
+			if used := after.TotalAlloc - before.TotalAlloc; used > uint64(c.limit) {
+				t.Errorf("%d items: a file of %d bytes took %d MB, with a limit of %d MB", items, len(out.Data), used>>20, c.limit>>20)
+			}
+		}
+	}
+}
+
+// Hundreds of extra bytes are valid, and their models count for each decoder. A read with
+// more goroutines than the limit has room for uses fewer.
+func TestExtraByteModels(t *testing.T) {
+	ctx := context.Background()
+	h := header(6)
+	h.RecordLength = 1000
+	vlrs := []las.VLR{{UserID: las.ProjectionUserID, RecordID: las.WKTRecordID, Data: []byte("WKT\x00")}}
+	out := &las.MemoryOutput{}
+	w, err := copc.NewWriter(out, h, copc.Info{CenterX: 50, CenterY: 50, CenterZ: 50, HalfSize: 50, Spacing: 1}, &copc.WriterOptions{VLRs: vlrs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for x := range int32(4) {
+		if err := w.WriteNode(copc.Key{Level: 1, X: x & 1, Y: x >> 1}, make([]byte, 100*1000), 100); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	v, err := laz.NewVLR(6, 970, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Columns of X, Y and Z take 12 bytes a point, and models count past 8 MiB.
+	models := v.ModelBytes() - 8<<20
+	for _, c := range []struct {
+		concurrency int
+		limit       int64
+		ok          bool
+	}{
+		{1, 400*12 + 100*1000 + models, true},
+		{1, 400*12 + 100*1000 + models - 1, false},
+		{4, 400*12 + 400*1000 + 4*models, true},
+		{4, 400*12 + 100*1000 + models, true},
+		{4, 400*12 + 100*1000 + models - 1, false},
+	} {
+		f, err := copc.Open(ctx, storeWith(t, out.Data), "f", &copc.Options{MaxDecodedBytes: c.limit, Concurrency: c.concurrency})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := f.Query(ctx, copc.Query{Fields: las.XYZ})
+		if c.ok != (err == nil) || err == nil && p.Len() != 400 {
+			t.Errorf("concurrency %d, limit %d: %v", c.concurrency, c.limit, err)
+		}
+		if !c.ok {
+			continue
+		}
+		n := 0
+		for p, err := range f.QueryChunks(ctx, copc.Query{Fields: las.XYZ}) {
+			if err != nil {
+				t.Fatalf("concurrency %d, limit %d: a batch: %v", c.concurrency, c.limit, err)
+			}
+			n += p.Len()
+		}
+		for p, err := range f.Reader().Chunks(ctx, las.XYZ) {
+			if err != nil {
+				t.Fatalf("concurrency %d, limit %d: a chunk: %v", c.concurrency, c.limit, err)
+			}
+			n += p.Len()
+		}
+		if n != 800 {
+			t.Errorf("concurrency %d, limit %d: %d points in batches and chunks", c.concurrency, c.limit, n)
 		}
 	}
 }

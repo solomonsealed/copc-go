@@ -18,7 +18,8 @@ type Decoder struct {
 
 // NewDecoder returns a decoder for a file's LASzip record. Only the layers of the
 // fields asked for are decoded, in formats 6 to 10; other formats have no layers
-// and decode everything.
+// and decode everything. Its models take up to v.ModelBytes() whatever the fields: check
+// that first for a file you don't trust, as copc.Options.MaxDecodedBytes does.
 func NewDecoder(v *VLR, fields las.Field) (*Decoder, error) {
 	if n := v.RecordLength(); n == 0 || n > math.MaxUint16 {
 		return nil, fmt.Errorf("laz: items add up to records of %d bytes", n)
