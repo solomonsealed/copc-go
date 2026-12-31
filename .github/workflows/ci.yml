@@ -24,7 +24,7 @@ jobs:
     # step of its own, and consistency/golazgate is a standalone tool (DECISIONS.md).
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -38,7 +38,7 @@ jobs:
         os: [macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -59,7 +59,7 @@ jobs:
     # macOS, where the recordings were made.
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -73,7 +73,7 @@ jobs:
         working-directory: consistency
       # copcverify, the other COPC validator, has no release for every platform. It
       # builds from a pinned commit, and TestValidatorVerdicts runs it on every build.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: hobuinc/copcverify
           ref: c7d8c5ac41e3d300b93ecc02ae94a71975e81ac9
@@ -121,7 +121,7 @@ jobs:
     # A short pass over every target; consistency/fuzz.sh runs them for longer.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
