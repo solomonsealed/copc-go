@@ -32,8 +32,10 @@ type Options struct {
 	// MaxDecodedBytes limits the memory one read allocates for decoded points, for
 	// their columns and their records while decoding: 16 GiB by default. Records can
 	// be 64 KiB long, so counting points is not enough. A COPC query holds the records
-	// of one node per goroutine at once. A Worker wants far less: Go can't recover
-	// from running out of memory there.
+	// of one node per goroutine at once. Each goroutine also has the decompressor's
+	// models, which count past 8 MiB: no point format needs more, unless its records
+	// have hundreds of extra bytes. A Worker wants far less: Go can't recover from
+	// running out of memory there.
 	MaxDecodedBytes int64
 	// Concurrency is the number of chunks decoded at once. By default it is
 	// GOMAXPROCS, which is one in a Worker.

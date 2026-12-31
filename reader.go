@@ -324,21 +324,42 @@ func (r *Reader) Chunks(ctx context.Context, fields las.Field) iter.Seq2[*las.Po
 // errStop ends a loop whose consumer stopped asking.
 var errStop = errors.New("copc: stopped")
 
+// freeModels is how much memory the models of a decoder take without counting against
+// the limit. Those of every point format fit, with more than 300 extra bytes, so a small
+// limit still reads the files it did before models counted.
+const freeModels = 8 << 20
+
+// models returns how much of the limit the models of one decoder take.
+func (r *Reader) models() uint64 {
+	if r.lazVLR == nil {
+		return 0
+	}
+	return uint64(max(r.lazVLR.ModelBytes()-freeModels, 0))
+}
+
 // checkDecoded refuses to decode n points at once if that takes more memory than the
-// limit: their columns, and their records while decoding.
+// limit: their columns, their records while decoding, and one decoder's models.
 func (r *Reader) checkDecoded(fields las.Field, n uint64) error {
-	return r.checkMemory(fields, n, n)
+	return r.checkMemory(fields, n, n, 1)
 }
 
 // checkMemory refuses to decode n points into columns if that takes more memory than
-// the limit, with at most records of them held as records at once.
-func (r *Reader) checkMemory(fields las.Field, n, records uint64) error {
+// the limit, with at most records of them held as records at once, by so many decoders.
+func (r *Reader) checkMemory(fields las.Field, n, records, decoders uint64) error {
 	h := r.header
 	column := uint64(las.ColumnBytes(h.Format, h.ExtraBytes(), fields))
 	record := uint64(h.RecordLength)
-	limit := uint64(r.opts.MaxDecodedBytes)
-	if column > 0 && n > limit/column || record > 0 && records > (limit-n*column)/record {
-		return fmt.Errorf("copc: %s: %d points of %d bytes each, and %d records of %d bytes at once, more than the limit of %d bytes", r.src.key, n, column, records, record, limit)
+	models := r.models()
+	left := uint64(r.opts.MaxDecodedBytes)
+	for _, m := range [...]struct{ count, size uint64 }{{n, column}, {records, record}, {decoders, models}} {
+		if m.size > 0 && m.count > left/m.size {
+			what := fmt.Sprintf("%d points of %d bytes each, and %d records of %d bytes at once", n, column, records, record)
+			if models > 0 {
+				what = fmt.Sprintf("%d points of %d bytes each, %d records of %d bytes at once, and %d decoders with %d bytes of models each", n, column, records, record, decoders, models)
+			}
+			return fmt.Errorf("copc: %s: %s, more than the limit of %d bytes", r.src.key, what, r.opts.MaxDecodedBytes)
+		}
+		left -= m.count * m.size
 	}
 	return nil
 }
@@ -388,15 +409,15 @@ func (r *Reader) eachStream(ctx context.Context, fields las.Field, yield func(*l
 	if err != nil {
 		return err
 	}
-	d, err := laz.NewDecoder(r.lazVLR, fields)
-	if err != nil {
-		return fmt.Errorf("copc: %s: %w", r.src.key, err)
-	}
 	if h.PointCount > r.opts.MaxPoints {
 		return fmt.Errorf("copc: %s: %d points, more than the limit of %d", r.src.key, h.PointCount, r.opts.MaxPoints)
 	}
 	if err := r.checkDecoded(fields, min(h.PointCount, batchPoints)); err != nil {
 		return err
+	}
+	d, err := laz.NewDecoder(r.lazVLR, fields)
+	if err != nil {
+		return fmt.Errorf("copc: %s: %w", r.src.key, err)
 	}
 	s := d.NewStream(data, int(h.PointCount))
 	for left := h.PointCount; left > 0; {
@@ -421,15 +442,15 @@ func (r *Reader) eachSequential(ctx context.Context, fields las.Field, yield fun
 	if err != nil {
 		return err
 	}
-	d, err := laz.NewDecoder(r.lazVLR, fields)
-	if err != nil {
-		return fmt.Errorf("copc: %s: %w", r.src.key, err)
-	}
 	if uint64(r.lazVLR.ChunkSize) > r.opts.MaxChunkPoints {
 		return fmt.Errorf("copc: %s: chunks of %d points, more than the limit of %d", r.src.key, r.lazVLR.ChunkSize, r.opts.MaxChunkPoints)
 	}
 	if err := r.checkDecoded(fields, min(h.PointCount, uint64(r.lazVLR.ChunkSize))); err != nil {
 		return err
+	}
+	d, err := laz.NewDecoder(r.lazVLR, fields)
+	if err != nil {
+		return fmt.Errorf("copc: %s: %w", r.src.key, err)
 	}
 	pos := 0
 	for left := h.PointCount; left > 0; {
@@ -463,7 +484,8 @@ func (r *Reader) eachChunk(ctx context.Context, fields las.Field, yield func(*la
 			if c.Points > r.opts.MaxChunkPoints {
 				return fmt.Errorf("copc: %s: chunk of %d points, more than the limit of %d", r.src.key, c.Points, r.opts.MaxChunkPoints)
 			}
-			if err := r.checkDecoded(fields, total+c.Points); err != nil {
+			decoders := uint64(min(end-start+1, r.opts.Concurrency))
+			if err := r.checkMemory(fields, total+c.Points, total+c.Points, decoders); err != nil {
 				if end == start {
 					return err
 				}
