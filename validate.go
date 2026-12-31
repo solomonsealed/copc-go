@@ -3,6 +3,8 @@ package copc
 import (
 	"context"
 	"fmt"
+	"math"
+	"slices"
 	"sort"
 
 	"github.com/solomonsealed/copc-go/las"
@@ -34,7 +36,10 @@ func (r *Report) warnf(format string, args ...any) {
 // Validate checks what the COPC specification and copc-validator ask of a file: the
 // records, the chunks and the hierarchy, whose entries must lead to all the points and
 // no others. With deep, it decodes every node too, to check that its points lie in its
-// cube and are in order of GPS time. An error says the check itself could not go on.
+// cube and are in order of GPS time: as many nodes at once as Options.Concurrency and
+// MaxDecodedBytes allow. An error says the check itself could not go on. If ctx ends, that
+// is its error, and there is no report. A store that fails to give the chunk table or a
+// node counts as an error of the file.
 func (f *File) Validate(ctx context.Context, deep bool) (*Report, error) {
 	r := &Report{}
 	h := f.Header()
@@ -112,68 +117,118 @@ func (f *File) Validate(ctx context.Context, deep bool) (*Report, error) {
 			}
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err // the file is not to blame
+	}
 	if !deep {
 		return r, nil
 	}
-	const fields = las.XYZ | las.GPSTime
-	min, max := las.Bounds{}, las.Bounds{}
-	first := true
-	gpsMin, gpsMax := 0.0, 0.0
+	// Each goroutine holds the points of a node. The limit on decoded memory has to hold
+	// for all of them together, whichever nodes they have.
+	var largest uint64
 	for _, e := range entries {
-		p, err := f.ReadNode(ctx, e, fields)
+		largest = max(largest, uint64(e.PointCount))
+	}
+	workers := uint64(max(min(f.opts.Concurrency, len(entries)), 1))
+	for workers > 1 && f.reader.checkMemory(checkedFields, workers*largest, workers*largest, workers) != nil {
+		workers--
+	}
+	// What the nodes show is put together in the order of the file, and a few at a time, as
+	// there can be millions of them.
+	var all extent
+	first := true
+	for nodes := range slices.Chunk(entries, int(64*workers)) {
+		checks := make([]nodeCheck, len(nodes))
+		err := parallel(ctx, len(nodes), int(workers), func() (struct{}, error) { return struct{}{}, nil }, func(ctx context.Context, _ struct{}, i int) error {
+			checks[i] = f.checkNode(ctx, nodes[i])
+			return ctx.Err() // a node's own error is for the report
+		})
 		if err != nil {
-			r.errorf("node %s: %v", e.Key, err)
-			continue
+			return nil, err
 		}
-		cube := f.info.Cube(e.Key)
-		outside, unordered := 0, 0
-		for i := range p.Len() {
-			x, y, z := p.RealX(i), p.RealY(i), p.RealZ(i)
-			if !cube.Contains(x, y, z) {
-				outside++
-			}
-			if i > 0 && p.GPSTime[i] < p.GPSTime[i-1] {
-				unordered++
+		for i, c := range checks {
+			e := nodes[i]
+			if c.err != nil {
+				r.errorf("node %s: %v", e.Key, c.err)
+				continue
 			}
 			if first {
-				min, max = las.Bounds{MinX: x, MinY: y, MinZ: z}, las.Bounds{MaxX: x, MaxY: y, MaxZ: z}
-				gpsMin, gpsMax, first = p.GPSTime[i], p.GPSTime[i], false
+				all.min, all.max, first = c.first, c.first, false
 			}
-			min.MinX, min.MinY, min.MinZ = minF(min.MinX, x), minF(min.MinY, y), minF(min.MinZ, z)
-			max.MaxX, max.MaxY, max.MaxZ = maxF(max.MaxX, x), maxF(max.MaxY, y), maxF(max.MaxZ, z)
-			gpsMin, gpsMax = minF(gpsMin, p.GPSTime[i]), maxF(gpsMax, p.GPSTime[i])
-		}
-		if outside > 0 {
-			r.errorf("node %s: %d of %d points outside its cube", e.Key, outside, p.Len())
-		}
-		if unordered > 0 {
-			r.warnf("node %s: points not in order of GPS time", e.Key)
+			all.add(c.min, c.max)
+			if c.outside > 0 {
+				r.errorf("node %s: %d of %d points outside its cube", e.Key, c.outside, e.PointCount)
+			}
+			if c.unordered > 0 {
+				r.warnf("node %s: points not in order of GPS time", e.Key)
+			}
 		}
 	}
 	if !first {
 		b := h.Bounds()
-		if min.MinX != b.MinX || min.MinY != b.MinY || min.MinZ != b.MinZ || max.MaxX != b.MaxX || max.MaxY != b.MaxY || max.MaxZ != b.MaxZ {
-			r.warnf("the header's bounds %+v are not the points' (%v, %v, %v) to (%v, %v, %v)", b, min.MinX, min.MinY, min.MinZ, max.MaxX, max.MaxY, max.MaxZ)
+		if all.min[0] != b.MinX || all.min[1] != b.MinY || all.min[2] != b.MinZ || all.max[0] != b.MaxX || all.max[1] != b.MaxY || all.max[2] != b.MaxZ {
+			r.warnf("the header's bounds %+v are not the points' (%v, %v, %v) to (%v, %v, %v)", b, all.min[0], all.min[1], all.min[2], all.max[0], all.max[1], all.max[2])
 		}
-		if gpsMin != info.GPSTimeMin || gpsMax != info.GPSTimeMax {
-			r.warnf("the info record's GPS times %v to %v are not the points' %v to %v", info.GPSTimeMin, info.GPSTimeMax, gpsMin, gpsMax)
+		if all.min[3] != info.GPSTimeMin || all.max[3] != info.GPSTimeMax {
+			r.warnf("the info record's GPS times %v to %v are not the points' %v to %v", info.GPSTimeMin, info.GPSTimeMax, all.min[3], all.max[3])
 		}
 	}
 	return r, nil
 }
 
-func minF(a, b float64) float64 {
-	if b < a {
-		return b
-	}
-	return a
+// checkedFields are the fields that Validate checks.
+const checkedFields = las.XYZ | las.GPSTime
+
+// extent is the range of some points' x, y, z and GPS time.
+type extent struct {
+	min, max [4]float64
 }
 
-func maxF(a, b float64) float64 {
-	if b > a {
-		return b
+// add grows the extent to hold a range. A NaN in it changes nothing.
+func (e *extent) add(min, max [4]float64) {
+	for i := range e.min {
+		if min[i] < e.min[i] {
+			e.min[i] = min[i]
+		}
+		if max[i] > e.max[i] {
+			e.max[i] = max[i]
+		}
 	}
-	return a
+}
+
+// nodeCheck is what the points of a node show.
+type nodeCheck struct {
+	extent
+	// first is the first point's x, y, z and GPS time. The file's extent starts from its
+	// first point, so a NaN there stays, and one anywhere else doesn't count.
+	first              [4]float64
+	outside, unordered int
+	err                error
+}
+
+func (f *File) checkNode(ctx context.Context, e Entry) (c nodeCheck) {
+	p, err := f.ReadNode(ctx, e, checkedFields)
+	if err != nil {
+		c.err = err
+		return c
+	}
+	cube := f.info.Cube(e.Key)
+	for i := range c.min {
+		c.min[i], c.max[i] = math.Inf(1), math.Inf(-1)
+	}
+	for i := range p.Len() {
+		v := [4]float64{p.RealX(i), p.RealY(i), p.RealZ(i), p.GPSTime[i]}
+		if i == 0 {
+			c.first = v
+		} else if v[3] < p.GPSTime[i-1] {
+			c.unordered++
+		}
+		if !cube.Contains(v[0], v[1], v[2]) {
+			c.outside++
+		}
+		c.add(v, v)
+	}
+	return c
 }
 
 func (k Key) String() string { return fmt.Sprintf("%d-%d-%d-%d", k.Level, k.X, k.Y, k.Z) }

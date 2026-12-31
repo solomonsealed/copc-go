@@ -3,16 +3,19 @@ package copc_test
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"reflect"
 	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	zarr "github.com/solomonsealed/zarr-go"
 
@@ -901,6 +904,203 @@ func TestValidateWKTInEVLR(t *testing.T) {
 		if rep, err := f.Validate(ctx, true); err != nil || !slices.Equal(rep.Errors, c.want) {
 			t.Errorf("with WKT %q: %v, %+v", c.wkt, err, rep)
 		}
+	}
+}
+
+// octants returns a COPC file of the eight nodes of level 1, in the order of their keys,
+// with n points each. change can spoil a node's points.
+func octants(t *testing.T, n int, change func(node int, p *las.Points)) []byte {
+	t.Helper()
+	info := copc.Info{CenterX: 50, CenterY: 50, CenterZ: 50, HalfSize: 50, Spacing: 1}
+	out := &las.MemoryOutput{}
+	w, err := copc.NewWriter(out, header(6), info, &copc.WriterOptions{
+		VLRs: []las.VLR{{UserID: las.ProjectionUserID, RecordID: las.WKTRecordID, Data: []byte("WKT\x00")}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 8 {
+		k := copc.RootKey.Child(i)
+		cube := info.Cube(k)
+		p := las.NewPoints(6, 0, las.All, n)
+		for j := range n {
+			p.X[j], p.Y[j], p.Z[j] = int32(cube.MinX*100)+int32(j), int32(cube.MinY*100)+int32(2*j), int32(cube.MinZ*100)+int32(3*j)
+			p.GPSTime[j] = float64(j)
+		}
+		if change != nil {
+			change(i, p)
+		}
+		records, err := p.Pack(nil, 0, n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.WriteNode(k, records, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return out.Data
+}
+
+// The report lists what is wrong in the order of the file, however many nodes are checked
+// at once.
+func TestValidateReport(t *testing.T) {
+	ctx := context.Background()
+	data := octants(t, 50, func(node int, p *las.Points) {
+		switch node {
+		case 0: // the first time of the file is NaN, which nothing is less or more than
+			p.GPSTime[0] = math.NaN()
+		case 2: // outside the cube
+			p.X[7], p.X[8] = -100, 20000
+		case 3: // out of order
+			p.GPSTime[20], p.GPSTime[30] = -5, 1000
+		case 6: // both
+			p.Z[0], p.GPSTime[1] = 0, -1
+		}
+	})
+	f, err := copc.Open(ctx, storeWith(t, data), "f", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes, err := f.Nodes(ctx, copc.Query{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range nodes {
+		if e.Key == copc.RootKey.Child(4) { // the size of a layer is absurd
+			binary.LittleEndian.PutUint32(data[e.Offset+34:], math.MaxInt32)
+		}
+	}
+	want := &copc.Report{
+		Nodes: 8, Points: 400,
+		Errors: []string{
+			"node 1-0-1-0: 2 of 50 points outside its cube",
+			"node 1-0-0-1: copc: f: node 1-0-0-1: codec: corrupt chunk: unexpected EOF",
+			"node 1-0-1-1: 1 of 50 points outside its cube",
+		},
+		Warnings: []string{
+			"node 1-1-1-0: points not in order of GPS time",
+			"node 1-0-1-1: points not in order of GPS time",
+			"the info record's GPS times NaN to NaN are not the points' NaN to NaN",
+		},
+	}
+	for _, concurrency := range []int{1, 3, 100} {
+		f, err := copc.Open(ctx, storeWith(t, data), "f", &copc.Options{Concurrency: concurrency})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := f.Validate(ctx, true); err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("%d nodes at once: %v\n%q\n%q", concurrency, err, got.Errors, got.Warnings)
+		}
+	}
+}
+
+// With deep, Validate reads as many nodes at once as Options.Concurrency says, and fewer if
+// the limit on decoded memory doesn't hold as many.
+func TestValidateNodesAtOnce(t *testing.T) {
+	data := octants(t, 50, nil)
+	const node = 50 * (3*4 + 8 + 30) // bytes: a node's XYZ, GPS times and records
+	for _, c := range []struct {
+		opts copc.Options
+		want int
+	}{
+		{copc.Options{Concurrency: 1}, 1},
+		{copc.Options{Concurrency: 3}, 3},
+		{copc.Options{Concurrency: 100}, 8},
+		{copc.Options{Concurrency: 8, MaxDecodedBytes: 2 * node}, 2},
+		{copc.Options{Concurrency: 8, MaxDecodedBytes: node}, 1},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			nodes := map[int64]bool{}
+			gs := &gateStore{Store: storeWith(t, data), gate: make(chan struct{}), held: func(r zarr.ByteRange) bool { return nodes[r.Offset] }}
+			f, err := copc.Open(t.Context(), gs, "f", &c.opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entries, err := f.Nodes(t.Context(), copc.Query{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range entries {
+				nodes[int64(e.Offset)] = true
+			}
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				if report, err := f.Validate(t.Context(), true); err != nil || len(report.Errors)+len(report.Warnings) > 0 {
+					t.Errorf("%+v: %v, %+v", c.opts, err, report)
+				}
+			})
+			synctest.Wait()
+			gs.mu.Lock()
+			if len(gs.reads) != c.want {
+				t.Errorf("%+v: %d nodes at once, want %d", c.opts, len(gs.reads), c.want)
+			}
+			gs.mu.Unlock()
+			close(gs.gate)
+			wg.Wait()
+		})
+	}
+}
+
+// stopStore ends a context at one of its reads, and then reads nothing more, as stores over
+// a network do.
+type stopStore struct {
+	zarr.Store
+	reads, at atomic.Int64
+	stop      func()
+}
+
+func (s *stopStore) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, bool, error) {
+	if s.reads.Add(1) == s.at.Load() {
+		s.stop()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	return s.Store.Get(ctx, key, r)
+}
+
+// A check that is stopped, at whichever read, says nothing about the file: Validate returns
+// the context's error and no report of errors that the file doesn't have.
+func TestValidateStopped(t *testing.T) {
+	data := octants(t, 50, nil)
+	for _, deep := range []bool{false, true} {
+		for _, concurrency := range []int{1, 3} {
+			reads := int64(1)
+			for at := int64(0); at <= reads; at++ {
+				ctx, cancel := context.WithCancel(t.Context())
+				st := &stopStore{Store: storeWith(t, data), stop: cancel}
+				f, err := copc.Open(ctx, st, "f", &copc.Options{Concurrency: concurrency})
+				if err != nil {
+					t.Fatal(err)
+				}
+				opened := st.reads.Load()
+				if at > 0 { // the first time, the check goes to its end
+					st.at.Store(opened + at)
+				}
+				report, err := f.Validate(ctx, deep)
+				switch {
+				case at == 0:
+					if reads = st.reads.Load() - opened; err != nil || len(report.Errors) > 0 || reads < 4 {
+						t.Fatalf("a good file: %v, %+v, %d reads", err, report, reads)
+					}
+				case !errors.Is(err, context.Canceled) || report != nil:
+					t.Errorf("deep %v, %d nodes at once, stopped at read %d of %d: %v, %+v", deep, concurrency, at, reads, err, report)
+				}
+				cancel()
+			}
+		}
+	}
+	f, err := copc.Open(t.Context(), storeWith(t, data), "f", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now())
+	defer cancel()
+	if report, err := f.Validate(ctx, true); !errors.Is(err, context.DeadlineExceeded) || report != nil {
+		t.Errorf("past its deadline: %v, %+v", err, report)
 	}
 }
 
