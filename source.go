@@ -213,14 +213,22 @@ func mergeSpans(spans []span, gap, maxBytes int64) []request {
 	return out
 }
 
+// fullRequests is how many requests of Options.MaxRequestBytes a read holds. While its
+// goroutines decode one, others are on their way. More would take memory and save little time.
+const fullRequests = 4
+
 // readSpans fetches spans and calls fn for each with its bytes. Nearby spans share
 // a request; the chunks of a request still decode on separate goroutines, or merging
 // would make a file decode one request at a time. Each goroutine has its own state,
 // such as a decoder. Once a call fails or ctx ends, no new ones start.
+//
+// Requests go out in the order of the file, ahead of the goroutines that call fn, which
+// take the spans in the same order: with one goroutine, a file with several faults gives the
+// error of the first, whichever request fails first.
 func readSpans[S any](ctx context.Context, src source, spans []span, o *Options, newState func() (S, error), fn func(state S, s span, data []byte) error) error {
 	type fetch struct {
 		request
-		once sync.Once
+		done chan struct{} // closed once data or err is set
 		data []byte
 		err  error
 		left atomic.Int64
@@ -234,25 +242,73 @@ func readSpans[S any](ctx context.Context, src source, spans []span, o *Options,
 	jobs := make([]job, 0, len(spans))
 	for i := range requests {
 		f := &fetches[i]
-		f.request = requests[i]
+		f.request, f.done = requests[i], make(chan struct{})
 		f.left.Store(int64(len(f.spans)))
 		for _, s := range f.spans {
 			jobs = append(jobs, job{f, s})
 		}
 	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	var fetching sync.WaitGroup
+	defer fetching.Wait() // nothing reads from the store once the call returns
+	defer cancel()
+	var failed atomic.Bool
+	underWay := make(chan struct{}, o.Requests)
+	decoded := make(chan *fetch, len(fetches))
+	fetching.Go(func() {
+		// What the requests hold that are under way or not decoded yet. There is room for
+		// a few large ones, and always for a span for each goroutine.
+		heldSpans, heldBytes := 0, int64(0)
+		room := int64(min(o.Concurrency+1, fullRequests)) * min(o.MaxRequestBytes, math.MaxInt64/fullRequests)
+		for i := range fetches {
+			f := &fetches[i]
+			for heldSpans >= o.Concurrency && heldBytes+f.size > room {
+				select {
+				case d := <-decoded:
+					heldSpans, heldBytes = heldSpans-len(d.spans), heldBytes-d.size
+				case <-ctx.Done():
+					return
+				}
+			}
+			select {
+			case underWay <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			if failed.Load() || ctx.Err() != nil {
+				return
+			}
+			heldSpans, heldBytes = heldSpans+len(f.spans), heldBytes+f.size
+			fetching.Go(func() {
+				defer close(f.done)
+				if f.data, f.err = src.get(ctx, f.offset, f.size); f.err != nil {
+					failed.Store(true)
+				}
+				<-underWay
+			})
+		}
+	})
 	return parallel(ctx, len(jobs), o.Concurrency, newState, func(ctx context.Context, st S, i int) error {
-		j := jobs[i]
-		f := j.f
-		f.once.Do(func() { f.data, f.err = src.get(ctx, f.offset, f.size) })
+		f, s := jobs[i].f, jobs[i].s
+		select {
+		case <-f.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 		if f.err != nil {
 			return f.err
 		}
-		from := j.s.offset - f.offset
-		err := fn(st, j.s, f.data[from:from+j.s.size])
+		from := s.offset - f.offset
+		if err := fn(st, s, f.data[from:from+s.size]); err != nil {
+			failed.Store(true)
+			return err
+		}
 		if f.left.Add(-1) == 0 {
 			f.data = nil // a large read does not keep every request in memory
+			decoded <- f
 		}
-		return err
+		return nil
 	})
 }
 

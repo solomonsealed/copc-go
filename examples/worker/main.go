@@ -2,7 +2,7 @@
 
 // Command worker is a Cloudflare Worker, written in Go, that answers COPC queries
 // from an R2 bucket: only the hierarchy pages and node chunks a query reaches are
-// read, a range at a time, and nodes are decoded one after another.
+// read, a few ranges at once, and nodes are decoded one after another.
 //
 //	GET /query?key=autzen.copc.laz&minx=637000&miny=851000&maxx=638000&maxy=852000&resolution=1
 //
@@ -176,8 +176,8 @@ func setting(env js.Value, name string, fallback uint64) (uint64, error) {
 }
 
 // options returns the limits of a query. A query holds the columns of every point it
-// decodes, one node's records and one request at a time, and the hierarchy pages it
-// reads; the header and VLRs stay small.
+// decodes, one node's records at a time, requests of up to 8 MiB together, and the
+// hierarchy pages it reads; the header and VLRs stay small.
 func options(env js.Value) (*copc.Options, error) {
 	points, err := setting(env, "MAX_POINTS", 5_000_000)
 	if err != nil {
@@ -198,6 +198,7 @@ func options(env js.Value) (*copc.Options, error) {
 		MaxChunkPoints:    1 << 20,
 		MaxDecodedBytes:   int64(decoded),
 		Concurrency:       1,
+		Requests:          6, // the most that a Worker may wait for
 		MaxRequestBytes:   4 << 20,
 	}, nil
 }
