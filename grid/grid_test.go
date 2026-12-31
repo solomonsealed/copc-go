@@ -346,6 +346,18 @@ func TestMaxBytes(t *testing.T) {
 	if err := checkSize(Spec{MaxBytes: math.MaxInt64}, Frame{Width: math.MaxInt32, Height: math.MaxInt32}, 32, 2); !errors.Is(err, ErrTooLarge) {
 		t.Errorf("2^62 cells of 32 bytes: %v", err)
 	}
+	// A Spec's Frame can be larger. In an int64, its cells wrapped around to 1, 0 and -2^63.
+	for _, f := range []Frame{{Width: math.MaxInt, Height: math.MaxInt}, {Width: math.MaxInt/2 + 1, Height: 4}, {Width: math.MaxInt/2 + 1, Height: 2}} {
+		for _, spec := range []Spec{{Bin: true}, {}, {Bin: true, MaxBytes: math.MaxInt64}} {
+			spec.Resolution, spec.Frame = 1, &f
+			if _, err := New(spec); !errors.Is(err, ErrTooLarge) {
+				t.Errorf("New, %d by %d cells: %v", f.Width, f.Height, err)
+			}
+			if _, err := NewTerrain(spec, nil); !errors.Is(err, ErrTooLarge) {
+				t.Errorf("NewTerrain, %d by %d cells: %v", f.Width, f.Height, err)
+			}
+		}
+	}
 }
 
 // TestHugeWKT would overflow the stack in geozarr-go's parser, which can't be recovered
