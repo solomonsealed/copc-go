@@ -15,20 +15,17 @@ const point14MemSize = 40
 // compressed stream. It reuses its models and buffers between chunks and is not
 // safe for concurrent use.
 type ChunkReader struct {
-	lz         *LASzip
+	recordSize int
+
+	layers *layeredReader // of the layered compressor, or nil
+	taken  int            // the bytes its chunk takes
+
+	// The other compressors have one stream for all items.
 	dec        *ArithmeticDecoder
-	layered    bool
 	stream     *ByteStreamInArray
 	raw        []LASreadItem
 	compressed []LASreadItemCompressed
-
-	point      [][]byte // the in-memory item buffers of the current point
-	mem        []byte
-	diskSizes  []int
-	recordSize int
-	point14    bool
-
-	started bool
+	point      [][]byte // the items of the current point
 }
 
 // NewChunkReader returns a reader for the items of lz, decoding the layers in
@@ -43,20 +40,20 @@ func NewChunkReader(lz *LASzip, selective uint32) (*ChunkReader, error) {
 	if len(lz.Items) == 0 {
 		return nil, errors.New("codec: no items")
 	}
-	r := &ChunkReader{
-		lz:      lz,
-		dec:     NewArithmeticDecoder(),
-		layered: lz.Compressor == LASZIP_COMPRESSOR_LAYERED_CHUNKED,
-		stream:  NewByteStreamInArray(nil),
-		point14: lz.Items[0].Type == LASITEM_POINT14,
-	}
 	if err := checkItems(lz); err != nil {
 		return nil, err
 	}
-	memSize := 0
+	if lz.Compressor == LASZIP_COMPRESSOR_LAYERED_CHUNKED {
+		layers, err := newLayeredReader(lz, selective)
+		if err != nil {
+			return nil, err
+		}
+		return &ChunkReader{recordSize: layers.size, layers: layers}, nil
+	}
+	r := &ChunkReader{dec: NewArithmeticDecoder(), stream: NewByteStreamInArray(nil)}
 	for i := range lz.Items {
 		it := &lz.Items[i]
-		raw, compressed, err := newItemReader(it, r.dec, selective)
+		raw, compressed, err := newItemReader(it, r.dec)
 		if err != nil {
 			return nil, fmt.Errorf("item %d: %w", i, err)
 		}
@@ -67,24 +64,8 @@ func NewChunkReader(lz *LASzip, selective uint32) (*ChunkReader, error) {
 		}
 		r.raw = append(r.raw, raw)
 		r.compressed = append(r.compressed, compressed)
-		size := int(it.Size)
-		r.recordSize += size
-		r.diskSizes = append(r.diskSizes, size)
-		if it.Type == LASITEM_POINT14 {
-			size = point14MemSize
-		}
-		memSize += size
-	}
-	r.mem = make([]byte, memSize)
-	r.point = make([][]byte, len(lz.Items))
-	off := 0
-	for i := range lz.Items {
-		size := int(lz.Items[i].Size)
-		if lz.Items[i].Type == LASITEM_POINT14 {
-			size = point14MemSize
-		}
-		r.point[i] = r.mem[off : off+size]
-		off += size
+		r.point = append(r.point, make([]byte, it.Size))
+		r.recordSize += int(it.Size)
 	}
 	return r, nil
 }
@@ -111,7 +92,7 @@ func checkItems(lz *LASzip) error {
 }
 
 // newItemReader returns the raw and compressed readers of an item.
-func newItemReader(it *LASitem, dec *ArithmeticDecoder, selective uint32) (LASreadItem, LASreadItemCompressed, error) {
+func newItemReader(it *LASitem, dec *ArithmeticDecoder) (LASreadItem, LASreadItemCompressed, error) {
 	size := uint32(it.Size)
 	ver := it.Version
 	unknown := func() (LASreadItem, LASreadItemCompressed, error) {
@@ -154,46 +135,6 @@ func newItemReader(it *LASitem, dec *ArithmeticDecoder, selective uint32) (LASre
 		if ver == 1 {
 			return &LASreadItemRawWavepacket13LE{}, NewLASreadItemCompressedWavepacket13v1(dec), nil
 		}
-	case LASITEM_POINT14:
-		raw := &LASreadItemRawPoint14LE{}
-		switch ver {
-		case 2, 3:
-			return raw, NewLASreadItemCompressedPoint14v3(dec, selective), nil
-		case 4:
-			return raw, NewLASreadItemCompressedPoint14v4(dec, selective), nil
-		}
-	case LASITEM_RGB14:
-		raw := &LASreadItemRawRGB12LE{}
-		switch ver {
-		case 2, 3:
-			return raw, NewLASreadItemCompressedRGB14v3(dec, selective), nil
-		case 4:
-			return raw, NewLASreadItemCompressedRGB14v4(dec, selective), nil
-		}
-	case LASITEM_RGBNIR14:
-		raw := &LASreadItemRawRGBNIR14LE{}
-		switch ver {
-		case 2, 3:
-			return raw, NewLASreadItemCompressedRGBNIR14v3(dec, selective), nil
-		case 4:
-			return raw, NewLASreadItemCompressedRGBNIR14v4(dec, selective), nil
-		}
-	case LASITEM_BYTE14:
-		raw := NewLASreadItemRawByte(size)
-		switch ver {
-		case 2, 3:
-			return raw, NewLASreadItemCompressedByte14v3(dec, size, selective), nil
-		case 4:
-			return raw, NewLASreadItemCompressedByte14v4(dec, size, selective), nil
-		}
-	case LASITEM_WAVEPACKET14:
-		raw := &LASreadItemRawWavepacket13LE{}
-		switch ver {
-		case 3:
-			return raw, NewLASreadItemCompressedWavepacket14v3(dec, selective), nil
-		case 4:
-			return raw, NewLASreadItemCompressedWavepacket14v4(dec, selective), nil
-		}
 	}
 	return unknown()
 }
@@ -204,6 +145,11 @@ func (r *ChunkReader) RecordSize() int { return r.recordSize }
 // Begin starts decoding at the first point of a chunk or stream held in data,
 // and decodes that point into dst.
 func (r *ChunkReader) begin(dst, data []byte) error {
+	if r.layers != nil {
+		var err error
+		r.taken, err = r.layers.begin(dst, data)
+		return err
+	}
 	r.stream.Init(data)
 	var ctx uint32
 	for i := range r.raw {
@@ -211,61 +157,22 @@ func (r *ChunkReader) begin(dst, data []byte) error {
 			return err
 		}
 	}
-	if r.layered {
-		if err := r.dec.Init(r.stream, false); err != nil {
-			return err
-		}
-		// The chunk's point count: LASzip does not use it, and neither does this.
-		var count [4]byte
-		if err := r.stream.Get32bitsLE(count[:]); err != nil {
-			return err
-		}
-		for _, c := range r.compressed {
-			if err := c.ChunkSizes(); err != nil {
-				return err
-			}
-		}
-		for i, c := range r.compressed {
-			if err := c.Init(r.point[i], &ctx); err != nil {
-				return err
-			}
-		}
-	} else {
-		for i, c := range r.compressed {
-			if err := c.Init(r.point[i], &ctx); err != nil {
-				return err
-			}
-		}
-		if err := r.dec.Init(r.stream, true); err != nil {
+	for i, c := range r.compressed {
+		if err := c.Init(r.point[i], &ctx); err != nil {
 			return err
 		}
 	}
-	r.started = true
+	if err := r.dec.Init(r.stream, true); err != nil {
+		return err
+	}
 	r.record(dst)
 	return nil
 }
 
-// record writes the current point to dst in its layout on disk.
+// record writes the current point to dst.
 func (r *ChunkReader) record(dst []byte) {
-	first := 0
-	pos := 0
-	if r.point14 {
-		src := r.point[0]
-		_ = dst[29]
-		_ = src[39]
-		copy(dst[:14], src[:14])
-		dst[14] = src[24]
-		dst[15] = src[22]>>4 | (src[22]>>2&3)<<4 | src[14]&0xC0
-		dst[16] = src[23]
-		dst[17] = src[17]
-		dst[18], dst[19] = src[20], src[21]
-		dst[20], dst[21] = src[18], src[19]
-		copy(dst[22:30], src[32:40])
-		first, pos = 1, 30
-	}
-	for i := first; i < len(r.point); i++ {
-		copy(dst[pos:pos+r.diskSizes[i]], r.point[i])
-		pos += r.diskSizes[i]
+	for _, item := range r.point {
+		dst = dst[copy(dst, item):]
 	}
 }
 
@@ -285,14 +192,18 @@ func (r *ChunkReader) Decode(dst, data []byte, n int) (consumed int, err error) 
 	if err := r.Continue(dst[r.recordSize:], n-1); err != nil {
 		return 0, err
 	}
-	r.dec.Done()
-	pos, _ := r.stream.Tell()
-	return int(pos), nil
+	return r.Consumed(), nil
 }
 
 // Continue decodes the next n points of the chunk or stream a decoder started,
 // for reading an unchunked stream a piece at a time.
 func (r *ChunkReader) Continue(dst []byte, n int) error {
+	if r.layers != nil {
+		if err := r.layers.next(dst, n); err != nil {
+			return corrupt(err)
+		}
+		return nil
+	}
 	var ctx uint32
 	size := r.recordSize
 	for i := range n {
@@ -318,13 +229,16 @@ func (r *ChunkReader) Start(dst, data []byte) error {
 
 // Consumed returns the bytes of the chunk read so far.
 func (r *ChunkReader) Consumed() int {
+	if r.layers != nil {
+		return r.taken
+	}
 	pos, _ := r.stream.Tell()
 	return int(pos)
 }
 
 // corrupt marks running out of data as what it is here.
 func corrupt(err error) error {
-	if errors.Is(err, io.EOF) {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return fmt.Errorf("codec: chunk cut short: %w", io.ErrUnexpectedEOF)
 	}
 	return fmt.Errorf("codec: corrupt chunk: %w", err)

@@ -377,7 +377,7 @@ func (r *Reader) Chunks(ctx context.Context, fields las.Field) iter.Seq2[*las.Po
 var errStop = errors.New("copc: stopped")
 
 // freeModels is how much memory the models of a decoder take without counting against
-// the limit. Those of every point format fit, with more than 300 extra bytes, so a small
+// the limit. Those of every point format fit, with a thousand extra bytes, so a small
 // limit still reads the files it did before models counted.
 const freeModels = 8 << 20
 

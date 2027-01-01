@@ -97,9 +97,9 @@ func (r *LASreadItemRawByte) Read(item []byte, _ *uint32) error {
 // POINT14 — 30-byte on-disk → 40-byte LAStempReadPoint10 layout
 //
 // The C++ lasreaditemraw.hpp casts the output buffer to LAStempReadPoint10*
-// which is a 40-byte struct with alignment padding. The compressed readers
-// (LASreadItemCompressed_POINT14_v3/v4) also cast the item buffer to
-// LASpoint14* which includes fields up to gps_time at offset 32.
+// which is a 40-byte struct with alignment padding. The compressed writers
+// also cast the item buffer to LASpoint14*, which includes fields up to
+// gps_time at offset 32.
 //
 // LAStempReadPoint10 layout (C++ struct, LE):
 //   [ 0.. 3] X (I32)
@@ -241,59 +241,6 @@ func i32ClampI8(v int32) int32 {
 		return 127
 	}
 	return v
-}
-
-// ---------------------------------------------------------------------------
-// RGB14 — 6-byte raw reader (3×uint16, same layout as RGB12 for uncompressed)
-// ---------------------------------------------------------------------------
-
-type LASreadItemRawRGB14LE struct {
-	LASreadItemRaw
-}
-
-func (r *LASreadItemRawRGB14LE) Read(item []byte, _ *uint32) error {
-	return r.instream.GetBytes(item[:6])
-}
-
-// ---------------------------------------------------------------------------
-// RGBNIR14 — 8-byte raw reader (R+G+B+NIR, 4×uint16)
-// ---------------------------------------------------------------------------
-
-type LASreadItemRawRGBNIR14LE struct {
-	LASreadItemRaw
-}
-
-func (r *LASreadItemRawRGBNIR14LE) Read(item []byte, _ *uint32) error {
-	return r.instream.GetBytes(item[:8])
-}
-
-// ---------------------------------------------------------------------------
-// WAVEPACKET14 — 29-byte raw reader
-// ---------------------------------------------------------------------------
-
-type LASreadItemRawWavepacket14LE struct {
-	LASreadItemRaw
-}
-
-func (r *LASreadItemRawWavepacket14LE) Read(item []byte, _ *uint32) error {
-	return r.instream.GetBytes(item[:29])
-}
-
-// ---------------------------------------------------------------------------
-// BYTE14 — variable-size raw reader (extra bytes for types 6-10)
-// ---------------------------------------------------------------------------
-
-type LASreadItemRawByte14LE struct {
-	LASreadItemRaw
-	number uint32
-}
-
-func NewLASreadItemRawByte14LE(number uint32) *LASreadItemRawByte14LE {
-	return &LASreadItemRawByte14LE{number: number}
-}
-
-func (r *LASreadItemRawByte14LE) Read(item []byte, _ *uint32) error {
-	return r.instream.GetBytes(item[:r.number])
 }
 
 var errBufTooSmall = errBufTooSmallType{}

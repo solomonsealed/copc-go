@@ -708,12 +708,12 @@ func TestModelsLimit(t *testing.T) {
 	}
 }
 
-// Hundreds of extra bytes are valid, and their models count for each decoder. A read with
+// Thousands of extra bytes are valid, and their models count for each decoder. A read with
 // more goroutines than the limit has room for uses fewer.
 func TestExtraByteModels(t *testing.T) {
 	ctx := context.Background()
 	h := header(6)
-	h.RecordLength = 1000
+	h.RecordLength = 2000
 	vlrs := []las.VLR{{UserID: las.ProjectionUserID, RecordID: las.WKTRecordID, Data: []byte("WKT\x00")}}
 	out := &las.MemoryOutput{}
 	w, err := copc.NewWriter(out, h, copc.Info{CenterX: 50, CenterY: 50, CenterZ: 50, HalfSize: 50, Spacing: 1}, &copc.WriterOptions{VLRs: vlrs})
@@ -721,14 +721,14 @@ func TestExtraByteModels(t *testing.T) {
 		t.Fatal(err)
 	}
 	for x := range int32(4) {
-		if err := w.WriteNode(copc.Key{Level: 1, X: x & 1, Y: x >> 1}, make([]byte, 100*1000), 100); err != nil {
+		if err := w.WriteNode(copc.Key{Level: 1, X: x & 1, Y: x >> 1}, make([]byte, 100*2000), 100); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	v, err := laz.NewVLR(6, 970, 0)
+	v, err := laz.NewVLR(6, 1970, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -740,11 +740,11 @@ func TestExtraByteModels(t *testing.T) {
 		limit       int64
 		decoders    uint64 // as many as the limit has room for
 	}{
-		{1, 400*12 + 100*1000 + models, 1},
-		{1, 400*12 + 100*1000 + models - 1, 0},
-		{4, 400*12 + 400*1000 + 4*models, 4},
-		{4, 400*12 + 100*1000 + models, 1},
-		{4, 400*12 + 100*1000 + models - 1, 0},
+		{1, 400*12 + 100*2000 + models, 1},
+		{1, 400*12 + 100*2000 + models - 1, 0},
+		{4, 400*12 + 400*2000 + 4*models, 4},
+		{4, 400*12 + 100*2000 + models, 1},
+		{4, 400*12 + 100*2000 + models - 1, 0},
 	} {
 		f, err := copc.Open(ctx, storeWith(t, out.Data), "f", &copc.Options{MaxDecodedBytes: c.limit, Concurrency: c.concurrency})
 		if err != nil {
@@ -1066,7 +1066,7 @@ func TestValidateReport(t *testing.T) {
 		Nodes: 8, Points: 400,
 		Errors: []string{
 			"node 1-0-1-0: 2 of 50 points outside its cube",
-			"node 1-0-0-1: copc: f: node 1-0-0-1: codec: corrupt chunk: unexpected EOF",
+			"node 1-0-0-1: copc: f: node 1-0-0-1: codec: chunk cut short: unexpected EOF",
 			"node 1-0-1-1: 1 of 50 points outside its cube",
 		},
 		Warnings: []string{
