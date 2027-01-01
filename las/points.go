@@ -492,10 +492,39 @@ func (p *Points) AppendPoints(o *Points) error {
 	start := p.n
 	p.Resize(start + o.n)
 	f := p.Fields & o.Fields
-	for i := range o.n {
-		p.copyPoint(start+i, o, i, f)
-	}
+	put(f&XYZ, p.X, start, o.X)
+	put(f&XYZ, p.Y, start, o.Y)
+	put(f&XYZ, p.Z, start, o.Z)
+	put(f&Intensity, p.Intensity, start, o.Intensity)
+	put(f&Returns, p.ReturnNumber, start, o.ReturnNumber)
+	put(f&Returns, p.NumberOfReturns, start, o.NumberOfReturns)
+	put(f&Flags, p.Flags, start, o.Flags)
+	put(f&Classification, p.Classification, start, o.Classification)
+	put(f&ScanAngle, p.ScanAngle, start, o.ScanAngle)
+	put(f&UserData, p.UserData, start, o.UserData)
+	put(f&PointSourceID, p.PointSourceID, start, o.PointSourceID)
+	put(f&GPSTime, p.GPSTime, start, o.GPSTime)
+	put(f&RGB, p.Red, start, o.Red)
+	put(f&RGB, p.Green, start, o.Green)
+	put(f&RGB, p.Blue, start, o.Blue)
+	put(f&NIR, p.NIR, start, o.NIR)
+	put(f&ScannerChannel, p.ScannerChannel, start, o.ScannerChannel)
+	put(f&WavePacket, p.WavePacketIndex, start, o.WavePacketIndex)
+	put(f&WavePacket, p.WaveOffset, start, o.WaveOffset)
+	put(f&WavePacket, p.WaveSize, start, o.WaveSize)
+	put(f&WavePacket, p.WaveLocation, start, o.WaveLocation)
+	put(f&WavePacket, p.WaveXT, start, o.WaveXT)
+	put(f&WavePacket, p.WaveYT, start, o.WaveYT)
+	put(f&WavePacket, p.WaveZT, start, o.WaveZT)
+	put(f&ExtraBytes, p.Extra, start*p.ExtraSize, o.Extra)
 	return nil
+}
+
+// put copies a column to another from element at on, if both Points have its field.
+func put[T any](field Field, dst []T, at int, src []T) {
+	if field != 0 {
+		copy(dst[at:], src)
+	}
 }
 
 // copyPoint sets point i from point j of o, for the columns in f.
