@@ -1497,7 +1497,7 @@ func TestHierarchyLimitsAtOnce(t *testing.T) {
 	}
 	data, _ := writeNodes(t, nodes, 9)
 	rs := &rangeStore{Store: storeWith(t, data)}
-	f, err := copc.Open(context.Background(), rs, "f", nil)
+	f, err := copc.Open(context.Background(), rs, "f", &copc.Options{MergeGap: -1}) // a request for each page
 	if err != nil {
 		t.Fatal(err)
 	}

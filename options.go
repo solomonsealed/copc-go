@@ -46,7 +46,8 @@ type Options struct {
 	// request waits for the one before it.
 	Requests int
 	// MergeGap merges two chunks into one request if at most this many bytes
-	// separate them: 1 MiB by default. A negative value disables merging.
+	// separate them: 1 MiB by default. A negative value disables merging. For
+	// hierarchy pages, which are small, it is never more than 16 KiB.
 	MergeGap int64
 	// MaxRequestBytes limits a merged request: 16 MiB by default. A chunk larger
 	// than this is requested alone. The requests that are under way or not decoded yet

@@ -57,7 +57,7 @@ func (f *File) Nodes(ctx context.Context, q Query) ([]Entry, error) {
 	if !keep(RootKey) {
 		return nil, nil
 	}
-	err = f.visit(ctx, root, entry, keep, func(e Entry) error {
+	err = f.walk(ctx, root, entry, keep, func(e Entry) error {
 		if e.PointCount > 0 {
 			nodes = append(nodes, e)
 		}
