@@ -152,7 +152,7 @@ copc rasterize -resolution 1 -terrain out.copc.laz terrain.icechunk
 
 ## How it behaves
 
-**Over the network.** `Open` reads the first 589 bytes, then the rest of the VLRs. Queries
+**Over the network.** `Open` reads the first 16 KiB, which hold the VLRs of most files. Queries
 load the hierarchy pages they need, those of a level together, fetch node chunks with nearby
 ranges merged and several requests at once, and filter points against the bounds after
 decoding, as `readers.copc` does. Six random queries of `sofi.copc.laz`, 364 million points,

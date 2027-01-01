@@ -5,8 +5,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"math"
+	"slices"
 	"sync"
 
 	zarr "github.com/solomonsealed/zarr-go"
@@ -19,9 +21,15 @@ import (
 // chunks of their own: uncompressed files and unchunked compressed ones.
 const batchPoints = 50000
 
-// prefixBytes is what opening a file reads first: enough to identify a COPC file
-// and set up a decompressor, as the COPC specification promises.
-const prefixBytes = 589
+// prefixBytes is what opening a file reads first. The COPC specification promises enough to
+// identify a file and set up a decompressor in 589 bytes, but a file is not open before all
+// of its VLRs are read, and in most files 16 KiB hold them. From S3 they took as long as 589
+// bytes on a new connection. 32 KiB took a round trip more.
+const prefixBytes = 16 << 10
+
+// tableBytes is what reading a chunk table asks for first. The table of a billion points in
+// chunks of 50,000 takes about 48 KB.
+const tableBytes = 64 << 10
 
 // Reader reads a LAS or LAZ file from a store. It is safe for concurrent use: a call that
 // needs what another is reading waits for it, but no longer than its own context.
@@ -115,7 +123,9 @@ func (r *Reader) open(ctx context.Context) error {
 		}
 		data = append(data, more...)
 	}
-	section := data[h.HeaderSize:end]
+	// Kept with the 8 bytes after the VLRs, which say where a chunk table is.
+	r.src.head = slices.Clone(data[:min(int64(len(data)), end+8)])
+	section := r.src.head[h.HeaderSize:end:end]
 	r.vlrs, _ = las.ParseVLRs(section, int(min(h.VLRCount, math.MaxInt32)))
 	if r.extra, err = las.ExtraDimsOf(r.vlrs, h.ExtraBytes()); err != nil {
 		return fmt.Errorf("copc: %s: %w", r.src.key, err)
@@ -292,19 +302,32 @@ func (r *Reader) readTable(ctx context.Context) error {
 	if pointer < 0 {
 		return fmt.Errorf("copc: %s: chunk table at byte %d", r.src.key, pointer)
 	}
-	head, err = r.src.get(ctx, pointer, laz.TableHeaderSize)
+	// Most tables take one read. It is short because the pointer can be wrong: a longer
+	// table is read whole once its start looks like one.
+	left := int64(math.MaxInt64) // up to the EVLRs
+	if h := r.header; h.EVLRCount > 0 && h.EVLRStart <= math.MaxInt64 && int64(h.EVLRStart) > pointer {
+		left = int64(h.EVLRStart) - pointer
+	}
+	want := min(left, tableBytes, r.opts.MaxChunkBytes)
+	data, err := r.src.upTo(ctx, pointer, max(want, laz.TableHeaderSize))
 	if err != nil {
 		return err
 	}
-	if _, err := laz.ParseChunkTableHeader(head); err != nil {
+	if len(data) < laz.TableHeaderSize {
+		return fmt.Errorf("copc: %s: chunk table cut short at %d bytes: %w", r.src.key, len(data), zarr.ErrOutOfRange)
+	}
+	if _, err := laz.ParseChunkTableHeader(data); err != nil {
 		return fallback(err)
 	}
-	data, err := r.upToEVLRs(ctx, pointer)
-	if err != nil {
-		return err
-	}
 	r.sequential = false
+	data = data[:min(int64(len(data)), want)]
 	chunks, err := laz.ParseChunkTable(data, v, first, pointer, r.header.PointCount, r.opts.MaxChunks)
+	if errors.Is(err, io.ErrUnexpectedEOF) && int64(len(data)) == want && want < left {
+		if data, err = r.upToEVLRs(ctx, pointer); err != nil {
+			return err
+		}
+		chunks, err = laz.ParseChunkTable(data, v, first, pointer, r.header.PointCount, r.opts.MaxChunks)
+	}
 	if err != nil {
 		if errors.Is(err, laz.ErrBadChunkTable) {
 			return fallback(err)
