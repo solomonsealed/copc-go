@@ -3,6 +3,9 @@ package copc_test
 import (
 	"context"
 	"errors"
+	"iter"
+	"maps"
+	"math/rand/v2"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -14,9 +17,25 @@ import (
 )
 
 // flatTree returns a COPC file with the octree of a survey, whose points lie on a surface:
-// each node has four children, down to a level. A node holds one point, since only the
-// hierarchy matters here.
+// each node has four children, down to a level.
 func flatTree(t *testing.T, levels int32, pageEntries int) []byte {
+	t.Helper()
+	return treeFile(t, pageEntries, func(yield func(copc.Key) bool) {
+		for level := range levels {
+			for x := range int32(1) << level {
+				for y := range int32(1) << level {
+					if !yield(copc.Key{Level: level, X: x, Y: y}) {
+						return
+					}
+				}
+			}
+		}
+	})
+}
+
+// treeFile returns a COPC file with some nodes. Each holds one point, since only the
+// hierarchy matters here.
+func treeFile(t *testing.T, pageEntries int, nodes iter.Seq[copc.Key]) []byte {
 	t.Helper()
 	out := &las.MemoryOutput{}
 	w, err := copc.NewWriter(out, header(6), copc.Info{CenterX: 512, CenterY: 512, CenterZ: 512, HalfSize: 512, Spacing: 8}, &copc.WriterOptions{
@@ -37,13 +56,9 @@ func flatTree(t *testing.T, levels int32, pageEntries int) []byte {
 	}
 	inv := las.Inventory{Format: 6}
 	inv.AddRecords(record, 1, 30)
-	for level := range levels {
-		for x := range int32(1) << level {
-			for y := range int32(1) << level {
-				if err := w.WriteChunk(copc.Key{Level: level, X: x, Y: y}, chunk, &inv); err != nil {
-					t.Fatal(err)
-				}
-			}
+	for k := range nodes {
+		if err := w.WriteChunk(k, chunk, &inv); err != nil {
+			t.Fatal(err)
 		}
 	}
 	if err := w.Close(); err != nil {
@@ -90,7 +105,7 @@ func walkOrder(t *testing.T, f *copc.File, q copc.Query) (nodes []copc.Entry) {
 // below it. It reads only the pages it needs, and little of what lies between them.
 func TestPagesTogether(t *testing.T) {
 	// The pages of 25 entries are three deep. Those of the usual size are two.
-	deep, wide := flatTree(t, 6, 25), flatTree(t, 7, 0)
+	deep, wide := flatTree(t, 6, 25), flatTree(t, 8, 0)
 	for _, c := range []struct {
 		name  string
 		data  []byte
@@ -98,11 +113,11 @@ func TestPagesTogether(t *testing.T) {
 		pages int   // that it needs
 		want  []int // the requests of each round
 	}{
-		{"all of a deep hierarchy", deep, copc.Query{}, 245, []int{1, 1, 1}},
-		{"a quarter of a deep hierarchy", deep, square(1, 1, 510), 53, []int{1, 1, 1}},
+		{"all of a deep hierarchy", deep, copc.Query{}, 65, []int{1, 1, 1}},
+		{"a quarter of a deep hierarchy", deep, square(1, 1, 510), 17, []int{1, 1, 1}},
 		{"a small box in a deep hierarchy", deep, square(300, 300, 1), 2, []int{1, 1}},
-		{"all of a wide hierarchy", wide, copc.Query{}, 343, []int{1, 1}},
-		{"a box in a wide hierarchy", wide, square(800, 800, 100), 26, []int{1, 1}},
+		{"all of a wide hierarchy", wide, copc.Query{}, 213, []int{1, 1}},
+		{"a box in a wide hierarchy", wide, square(800, 800, 100), 10, []int{1, 1}},
 		{"a small box in a wide hierarchy", wide, square(900, 900, 1), 2, []int{1, 1}},
 		{"the first levels", wide, copc.Query{Resolution: 1}, 1, []int{1}},
 	} {
@@ -160,6 +175,100 @@ func pagesOf(t *testing.T, data []byte) []zarr.ByteRange {
 		t.Fatal(err)
 	}
 	return rs.ranges[opened:]
+}
+
+// The hierarchy of a large file takes few pages, and a program that reads them one by one
+// needs few for a part of the file or for an overview of it (#76).
+func TestWriterPages(t *testing.T) {
+	for _, c := range []struct {
+		levels                       int32
+		pages, overview, box, corner int
+	}{
+		{6, 1, 1, 1, 1},     // 1,365 nodes fit in a page
+		{7, 3, 3, 2, 1},     // 5,461: the fewest pages there can be
+		{8, 213, 1, 10, 21}, // 21,845: four levels in the root page, which an overview needs
+	} {
+		data := flatTree(t, c.levels, 0)
+		pages := pagesOf(t, data)
+		if len(pages) != c.pages {
+			t.Errorf("%d levels: %d pages, want %d", c.levels, len(pages), c.pages)
+		}
+		for name, q := range map[string]struct {
+			copc.Query
+			pages int
+		}{
+			"the first four levels": {copc.Query{Resolution: 1}, c.overview},
+			"a tenth of each side":  {square(800, 800, 100), c.box},
+			"half of each side":     {square(1, 1, 510), c.corner},
+		} {
+			rs := &rangeStore{Store: storeWith(t, data)}
+			f, err := copc.Open(t.Context(), rs, "f", &copc.Options{MergeGap: -1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			opened := len(rs.ranges)
+			if _, err := f.Nodes(t.Context(), q.Query); err != nil {
+				t.Fatal(err)
+			}
+			if n := len(rs.ranges) - opened; n != q.pages {
+				t.Errorf("%d levels: %s needs %d pages, want %d", c.levels, name, n, q.pages)
+			}
+		}
+	}
+}
+
+// Whatever the octree and the size of a page, every node is in one page, no page is too
+// large, and together they hold the nodes and a link to each page but the first.
+func TestWriterPagesOfAnyTree(t *testing.T) {
+	rng := rand.New(rand.NewPCG(76, 0))
+	for range 200 {
+		want := map[copc.Key]int32{copc.RootKey: 0}
+		for range 1 + rng.IntN(150) {
+			level := rng.Int32N(8)
+			side := int32(1) << level
+			k := copc.Key{Level: level, X: rng.Int32N(side), Y: rng.Int32N(side), Z: rng.Int32N(side)}
+			want[k] = 1
+			for a := k; a.Level > 0; {
+				a = a.Parent()
+				want[a] = max(want[a], 0) // an ancestor without points of its own
+			}
+		}
+		limit := 9 + rng.IntN(100)
+		data := treeFile(t, limit, func(yield func(copc.Key) bool) {
+			for k, points := range want {
+				if points > 0 && !yield(k) {
+					return
+				}
+			}
+		})
+		f, err := copc.Open(t.Context(), storeWith(t, data), "f", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[copc.Key]int32{}
+		visits := 0
+		if err := f.Walk(t.Context(), func(e copc.Entry) error {
+			got[e.Key] = e.PointCount
+			visits++
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !maps.Equal(got, want) || visits != len(want) {
+			t.Fatalf("pages of %d: %d visits to %d nodes of %d", limit, visits, len(got), len(want))
+		}
+		pages := pagesOf(t, data)
+		entries := 0
+		for _, p := range pages {
+			if p.Length > 32*int64(limit) {
+				t.Errorf("a page of %d bytes, and %d entries may be in one", p.Length, limit)
+			}
+			entries += int(p.Length / 32)
+		}
+		if entries != len(want)+len(pages)-1 {
+			t.Errorf("%d entries in %d pages for %d nodes", entries, len(pages), len(want))
+		}
+	}
 }
 
 // If pages can't be read together, a walk reads them one at a time and ends at the first

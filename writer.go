@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
 	"slices"
 
 	"github.com/solomonsealed/copc-go/las"
@@ -208,53 +210,16 @@ func (w *Writer) Close() error {
 }
 
 // marshalHierarchy lays out hierarchy pages, the root page first, and returns their
-// bytes and the root page's size. base is the file offset of the first byte. A page
-// takes nodes breadth first up to its limit; nodes it can't take start pages of their
-// own, reached from entries pointing to them.
+// bytes and the root page's size. base is the file offset of the first byte.
 func marshalHierarchy(entries map[Key]Entry, limit int, base uint64) ([]byte, uint64) {
-	children := map[Key][]Key{}
-	for k := range entries {
-		if k.Level > 0 {
-			p := k.Parent()
-			children[p] = append(children[p], k)
-		}
-	}
-	for _, c := range children {
-		slices.SortFunc(c, compareKeys)
-	}
-
-	type page struct {
-		root  Key
-		nodes []Key
-		// links are the nodes whose own page this page points to.
-		links []Key
-	}
-	var pages []*page
-	queue := []Key{RootKey}
-	for len(queue) > 0 {
-		pg := &page{root: queue[0]}
-		queue = queue[1:]
-		frontier := []Key{pg.root}
-		for len(frontier) > 0 {
-			k := frontier[0]
-			frontier = frontier[1:]
-			if len(pg.nodes)+len(frontier)+len(pg.links)+len(children[k])+1 > limit && len(pg.nodes) > 0 {
-				pg.links = append(pg.links, k)
-				queue = append(queue, k)
-				continue
-			}
-			pg.nodes = append(pg.nodes, k)
-			frontier = append(frontier, children[k]...)
-		}
-		pages = append(pages, pg)
-	}
+	pages := cutPages(entries, limit)
 
 	// Lay the pages out, and then fill them in: a link needs its page's place.
 	where := map[Key][2]uint64{}
 	offset := base
 	for _, pg := range pages {
 		size := uint64(len(pg.nodes)+len(pg.links)) * entrySize
-		where[pg.root] = [2]uint64{offset, size}
+		where[pg.nodes[0]] = [2]uint64{offset, size}
 		offset += size
 	}
 	data := make([]byte, 0, offset-base)
@@ -279,6 +244,112 @@ func marshalHierarchy(entries map[Key]Entry, limit int, base uint64) ([]byte, ui
 		}
 	}
 	return data, where[RootKey][1]
+}
+
+// hierarchyPage is a page of the hierarchy: the nodes in it, the one at its top first, and
+// the nodes that it links to, each at the top of another page.
+type hierarchyPage struct {
+	nodes, links []Key
+}
+
+const (
+	// overviewLevels is how many levels of an octree a picture of the whole file shows. With
+	// about 140 points to the side of a node, four levels make a thousand.
+	overviewLevels = 4
+	// overviewWeight is how much a page that such a picture needs counts, next to one that
+	// only a closer look at some place needs.
+	overviewWeight = 16
+)
+
+// cutPages cuts the hierarchy into pages of at most limit entries, the root page first.
+//
+// Most programs make a request for each page they need, so few pages are good. The first way
+// to cut makes the fewest. But in a large file these all begin near the root, and a picture of
+// the whole file needs dozens of them. The second way keeps the levels of that picture in the
+// root page, as untwine and PDAL do. It makes more pages below, of which a closer look needs
+// a few. cutPages takes the way that costs less: mostly the first up to some 30,000 nodes,
+// and the second in larger files.
+func cutPages(entries map[Key]Entry, limit int) []hierarchyPage {
+	keys := slices.SortedFunc(maps.Keys(entries), compareKeys)
+	children := map[Key][]Key{}
+	size := make(map[Key]int, len(keys)) // how many nodes there are from each one down
+	for _, k := range keys {
+		if k.Level > 0 {
+			children[k.Parent()] = append(children[k.Parent()], k)
+		}
+	}
+	for _, k := range slices.Backward(keys) {
+		size[k]++
+		if k.Level > 0 {
+			size[k.Parent()] += size[k]
+		}
+	}
+	var best []hierarchyPage
+	least := math.MaxInt
+	for _, levels := range []int32{0, overviewLevels} {
+		pages := cutPagesKeeping(levels, children, size, limit)
+		cost := 0
+		for _, pg := range pages {
+			if pg.nodes[0].Level < overviewLevels {
+				cost += overviewWeight
+			} else {
+				cost++
+			}
+		}
+		if cost < least {
+			best, least = pages, cost
+		}
+	}
+	return best
+}
+
+// cutPagesKeeping cuts the hierarchy into pages, the root page first. A page holds everything
+// from its top node down if that fits. If not, it holds the nodes whose subtrees are too
+// large for a page, and as many of the other subtrees as fit, the smallest first. Each of the
+// rest gets a page of its own. So a page begins where a whole subtree does, and not wherever
+// the page above happens to be full, which would leave a page for every few nodes. The root
+// page also holds the nodes of the first levels, as far as there is room.
+func cutPagesKeeping(levels int32, children map[Key][]Key, size map[Key]int, limit int) []hierarchyPage {
+	var pages []hierarchyPage
+	for tops := []Key{RootKey}; len(tops) > 0; tops = tops[1:] {
+		top := tops[0]
+		var pg hierarchyPage
+		used := 1       // entries: the nodes in the page, and those next below them
+		var whole []Key // the tops of subtrees to hold whole or not at all
+		for next := []Key{top}; len(next) > 0; next = next[1:] {
+			k := next[0]
+			if size[top] > limit && k != top {
+				hold := size[k] > limit || top == RootKey && k.Level < levels
+				if !hold || used+len(children[k]) > limit {
+					whole = append(whole, k)
+					continue
+				}
+			}
+			pg.nodes = append(pg.nodes, k)
+			used += len(children[k])
+			next = append(next, children[k]...)
+		}
+		fits := map[Key]bool{}
+		for _, k := range slices.SortedStableFunc(slices.Values(whole), func(a, b Key) int { return size[a] - size[b] }) {
+			if used += size[k] - 1; used > limit {
+				break
+			}
+			fits[k] = true
+		}
+		for _, k := range whole {
+			if !fits[k] {
+				pg.links = append(pg.links, k)
+				tops = append(tops, k)
+				continue
+			}
+			for next := []Key{k}; len(next) > 0; next = next[1:] {
+				pg.nodes = append(pg.nodes, next[0])
+				next = append(next, children[next[0]]...)
+			}
+		}
+		pages = append(pages, pg)
+	}
+	return pages
 }
 
 func compareKeys(a, b Key) int {
