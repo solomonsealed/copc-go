@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"iter"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -46,8 +47,8 @@ func runRasterize(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	// The points come twice, a batch at a time: first to find the grid's frame, then
-	// into the grid. So memory holds the grid and a few batches, not every point.
+	// The points come a batch at a time, so memory holds the grid and a few batches, not
+	// every point.
 	var points func(fields las.Field) iter.Seq2[*las.Points, error]
 	var r *copc.Reader
 	if f, err := copc.Open(ctx, st, key, nil); err == nil {
@@ -78,7 +79,10 @@ func runRasterize(ctx context.Context, args []string) error {
 		}
 	}
 	spec := grid.Spec{Resolution: *resolution, Radius: *radius, Bin: *bin, MaxBytes: *maxBytes}
-	extentFields := las.XYZ
+	fields := las.XYZ
+	if *terrain || *classes != "" {
+		fields |= las.Classification
+	}
 	if *classes != "" {
 		keep := map[uint8]bool{}
 		for _, c := range strings.Split(*classes, ",") {
@@ -89,7 +93,6 @@ func runRasterize(ctx context.Context, args []string) error {
 			keep[uint8(v)] = true
 		}
 		spec.Keep = func(p *las.Points, i int) bool { return keep[p.Classification[i]] }
-		extentFields |= las.Classification
 	}
 	if !*terrain {
 		for _, name := range strings.Split(*stats, ",") {
@@ -107,45 +110,86 @@ func runRasterize(ctx context.Context, args []string) error {
 			}
 		}
 	}
+	// on returns the Add of a grid on a frame, or of the terrain models, and their layers.
+	on := func(frame grid.Frame) (add func(context.Context, *las.Points) error, layers func() []grid.Layer, err error) {
+		spec.Frame = &frame
+		if *terrain {
+			t, err := grid.NewTerrain(spec, nil)
+			if err != nil {
+				return nil, nil, err
+			}
+			return t.Add, t.Layers, nil
+		}
+		g, err := grid.New(spec)
+		if err != nil {
+			return nil, nil, err
+		}
+		return g.Add, func() []grid.Layer { return g.Finish().Layers() }, nil
+	}
+	// A pass over the points finds the frame of their grid. If the grid is to hold all of
+	// them, the header can tell the frame beforehand, and the same pass fills a grid there.
+	// The header can be wrong, so that grid counts only if the points make the same frame.
 	extent := grid.NewExtent(spec)
-	for p, err := range points(extentFields) {
+	var add func(context.Context, *las.Points) error
+	var layers func() []grid.Layer
+	var guess grid.Frame
+	if *classes == "" && *boundsArg == "" && *queryRes == 0 {
+		if guess, err = headerFrame(r.Header(), *resolution); err == nil {
+			add, layers, _ = on(guess) // nil if the grid would be too large
+		}
+	}
+	for p, err := range points(fields) {
 		if err != nil {
 			return err
 		}
 		if err := extent.Add(p); err != nil {
 			return err
 		}
+		if add != nil {
+			if err := add(ctx, p); err != nil {
+				return err
+			}
+		}
 	}
 	frame, err := extent.Frame()
 	if err != nil {
 		return err
 	}
-	spec.Frame = &frame
-	// add is a grid's Add, or the terrain models'.
-	var add func(context.Context, *las.Points) error
-	var layers func() []grid.Layer
-	if *terrain {
-		t, err := grid.NewTerrain(spec, nil)
-		if err != nil {
+	if add == nil || frame != guess {
+		if add, layers, err = on(frame); err != nil {
 			return gridError(err)
 		}
-		add, layers = t.Add, t.Layers
-	} else {
-		g, err := grid.New(spec)
-		if err != nil {
-			return gridError(err)
-		}
-		add, layers = g.Add, func() []grid.Layer { return g.Finish().Layers() }
-	}
-	for p, err := range points(las.XYZ | las.Classification) {
-		if err != nil {
-			return err
-		}
-		if err := add(ctx, p); err != nil {
-			return err
+		for p, err := range points(fields) {
+			if err != nil {
+				return err
+			}
+			if err := add(ctx, p); err != nil {
+				return err
+			}
 		}
 	}
 	return writeGrid(ctx, output, *message, frame, layers(), crs)
+}
+
+// headerFrame returns the frame of a file's points if its header has their bounds. It goes
+// through raw coordinates, as a header and a grid can round the same real one differently.
+func headerFrame(h *las.Header, resolution float64) (grid.Frame, error) {
+	corners := las.NewPoints(h.Format, 0, las.XYZ, 2)
+	corners.Scale, corners.Offset = h.Scale, h.Offset
+	for i, corner := range [][3]float64{h.Min, h.Max} {
+		for axis, raw := range [][]int32{corners.X, corners.Y} {
+			v := math.Round((corner[axis] - h.Offset[axis]) / h.Scale[axis])
+			if !(v >= math.MinInt32 && v <= math.MaxInt32) {
+				return grid.Frame{}, fmt.Errorf("the header has %v as a bound", corner[axis])
+			}
+			raw[i] = int32(v)
+		}
+	}
+	extent := grid.NewExtent(grid.Spec{Resolution: resolution})
+	if err := extent.Add(corners); err != nil {
+		return grid.Frame{}, err
+	}
+	return extent.Frame()
 }
 
 // gridError says how to get past a grid's memory limit. A frame covers every point, so

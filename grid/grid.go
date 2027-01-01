@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image"
 	"math"
 	"slices"
 
@@ -105,7 +106,8 @@ func (f Frame) Transform() geozarr.Affine {
 }
 
 // Grid is a grid of statistics. Each slice holds Width*Height values, rows from north
-// to south; a cell without points holds NaN, and 0 in Count.
+// to south; a cell without points holds NaN, and 0 in Count. Before Finish, the slices hold
+// only the part of the frame around the points so far.
 type Grid struct {
 	Frame
 	Min, Max, Mean []float64
@@ -115,11 +117,14 @@ type Grid struct {
 
 	spec   Spec
 	radius float64
+	reach  float64 // how many columns and rows from a point's cell to look for others
 	stats  map[Stat]bool
 	means  []float64 // running means, before cells without points become NaN
 	done   bool
 
-	centerX, centerY []float64
+	// The columns and rows, from the south, that the slices hold, and those around points.
+	held, reached    image.Rectangle
+	centerX, centerY []float64 // of the held columns and rows
 }
 
 // New returns an empty grid for spec, which must have a Frame.
@@ -146,6 +151,7 @@ func newGrid(spec Spec, f Frame) (*Grid, error) {
 	if !(g.radius > 0) {
 		return nil, fmt.Errorf("grid: radius %v", g.radius)
 	}
+	g.reach = math.Ceil(g.radius/f.Resolution) + 1
 	stats := spec.Stats
 	if len(stats) == 0 {
 		stats = AllStats
@@ -167,12 +173,8 @@ func newGrid(spec Spec, f Frame) (*Grid, error) {
 	if int64(f.Width)*int64(f.Height) > 1<<40 {
 		return nil, fmt.Errorf("grid: %d by %d cells is too many", f.Width, f.Height)
 	}
-	n := f.Width * f.Height
-	g.Count = make([]uint32, n)
-	if !spec.Bin {
-		g.centerX = centers(f.OriginX, f.Resolution, f.Width)
-		g.centerY = centers(f.OriginY, f.Resolution, f.Height)
-	}
+	// The slices are empty until there are points: see hold.
+	g.Count = []uint32{}
 	for _, s := range stats {
 		if g.stats[s] {
 			continue
@@ -180,11 +182,11 @@ func newGrid(spec Spec, f Frame) (*Grid, error) {
 		g.stats[s] = true
 		switch s {
 		case Min:
-			g.Min = slices.Repeat([]float64{math.Inf(1)}, n)
+			g.Min = []float64{}
 		case Max:
-			g.Max = slices.Repeat([]float64{math.Inf(-1)}, n)
+			g.Max = []float64{}
 		case Mean:
-			g.means = make([]float64, n)
+			g.means = []float64{}
 		}
 	}
 	return g, nil
@@ -372,11 +374,15 @@ func (g *Grid) addPoint(x, y, v float64) {
 	row := math.Floor((y - g.OriginY) / res)
 	if g.spec.Bin {
 		if col >= 0 && row >= 0 && col < float64(g.Width) && row < float64(g.Height) {
-			g.update(int(col), int(row), v)
+			i, j := int(col), int(row)
+			if cell := image.Rect(i, j, i+1, j+1); !cell.In(g.held) {
+				g.hold(cell)
+			}
+			g.update(g.index(i-g.held.Min.X, j-g.held.Min.Y), v)
 		}
 		return
 	}
-	reach := math.Ceil(g.radius/res) + 1
+	reach := g.reach
 	// A point this far off reaches no cell. Converting its distance to an int could give
 	// anything, and a NaN is refused here too.
 	if !(col+reach >= 0 && col-reach < float64(g.Width) && row+reach >= 0 && row-reach < float64(g.Height)) {
@@ -386,6 +392,12 @@ func (g *Grid) addPoint(x, y, v float64) {
 	colHi := int(min(col+reach, float64(g.Width-1)))
 	rowLo := int(max(row-reach, 0))
 	rowHi := int(min(row+reach, float64(g.Height-1)))
+	if colLo < g.held.Min.X || rowLo < g.held.Min.Y || colHi >= g.held.Max.X || rowHi >= g.held.Max.Y {
+		g.hold(image.Rect(colLo, rowLo, colHi+1, rowHi+1))
+	}
+	// From here on, columns and rows count from the first ones held.
+	colLo, colHi = colLo-g.held.Min.X, colHi-g.held.Min.X
+	rowLo, rowHi = rowLo-g.held.Min.Y, rowHi-g.held.Min.Y
 	// Most of that square is too far away. A cell in a column or a row whose centre is a
 	// radius away does not count: the square root of dx*dx is dx to the last bit, and
 	// adding dy*dy makes it no smaller.
@@ -400,27 +412,67 @@ func (g *Grid) addPoint(x, y, v float64) {
 		if math.Abs(dy) >= g.radius {
 			continue
 		}
+		first := g.index(0, j)
 		for i := colLo; i <= colHi; i++ {
 			dx := g.centerX[i] - x
 			if math.Sqrt(float64(dx*dx)+float64(dy*dy)) < g.radius {
-				g.update(i, j, v)
+				g.update(first+i, v)
 			}
 		}
 	}
 }
 
-// centers returns the centres of n cells, fused as real's coordinates are.
-func centers(origin, res float64, n int) []float64 {
-	c := make([]float64, n)
+// hold makes room in the slices for a block of cells. They then hold the block around all
+// points so far, with a quarter more columns and rows on each side, or the whole frame if
+// that block is a quarter of it. So a frame far larger than its points need, as the header
+// of a file can give, takes at most four times the memory of that block.
+func (g *Grid) hold(cells image.Rectangle) {
+	g.reached = g.reached.Union(cells)
+	from, to := g.held, image.Rect(0, 0, g.Width, g.Height)
+	if w, h := g.reached.Dx(), g.reached.Dy(); w*h < g.Width*g.Height/4 {
+		room := image.Pt(w/4, h/4)
+		to = to.Intersect(image.Rectangle{Min: g.reached.Min.Sub(room), Max: g.reached.Max.Add(room)})
+	}
+	g.held = to
+	g.Count = moved(g.Count, from, to, 0)
+	g.Min = moved(g.Min, from, to, math.Inf(1))
+	g.Max = moved(g.Max, from, to, math.Inf(-1))
+	g.means = moved(g.means, from, to, 0)
+	if !g.spec.Bin {
+		g.centerX = centers(g.OriginX, g.Resolution, to.Min.X, to.Max.X)
+		g.centerY = centers(g.OriginY, g.Resolution, to.Min.Y, to.Max.Y)
+	}
+}
+
+// moved returns a larger block of cells with the values of one inside it, or nil for the
+// slice of a statistic that the grid leaves out.
+func moved[T any](values []T, from, to image.Rectangle, empty T) []T {
+	if values == nil {
+		return nil
+	}
+	out := slices.Repeat([]T{empty}, to.Dx()*to.Dy())
+	at := (to.Max.Y-from.Max.Y)*to.Dx() + from.Min.X - to.Min.X // of the first value, in the northwest
+	for row := range from.Dy() {
+		copy(out[at+row*to.Dx():], values[row*from.Dx():(row+1)*from.Dx()])
+	}
+	return out
+}
+
+// centers returns the centres of the cells from lo up to hi, fused as real's coordinates
+// are.
+func centers(origin, res float64, lo, hi int) []float64 {
+	c := make([]float64, hi-lo)
 	for i := range c {
-		c[i] = math.FMA(float64(i)+0.5, res, origin)
+		c[i] = math.FMA(float64(lo+i)+0.5, res, origin)
 	}
 	return c
 }
 
-// update counts a value in the cell at a column and a row counted from the south.
-func (g *Grid) update(col, row int, v float64) {
-	at := (g.Height-1-row)*g.Width + col
+// index returns where the slices keep a cell, from its column and row among those held.
+func (g *Grid) index(col, row int) int { return (g.held.Dy()-1-row)*g.held.Dx() + col }
+
+// update counts a value in the cell at an index.
+func (g *Grid) update(at int, v float64) {
 	g.Count[at]++
 	if g.Min != nil {
 		g.Min[at] = min(g.Min[at], v)
@@ -440,6 +492,9 @@ func (g *Grid) Finish() *Grid {
 		return g
 	}
 	g.done = true
+	if frame := image.Rect(0, 0, g.Width, g.Height); g.held != frame {
+		g.hold(frame)
+	}
 	g.Mean, g.means = g.means, nil
 	g.centerX, g.centerY = nil, nil
 	for i, n := range g.Count {

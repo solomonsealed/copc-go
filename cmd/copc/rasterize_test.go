@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -10,6 +11,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -187,6 +189,125 @@ func TestRasterizeInBatches(t *testing.T) {
 		rasterizeAtOnce(t, c.input, want, c.spec, c.terrain, c.query)
 		sameTree(t, got, want)
 		sameTree(t, want, got)
+	}
+}
+
+// A file's header says where its points are, so a grid of all of them takes one pass over
+// the file (#73). One of a class of points, whose extent the header doesn't give, takes two.
+func TestRasterizeReadsOnce(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	r, err := copc.OpenLAZ(ctx, zarr.NewLocalStoreReadOnly(filepath.Dir(corpusFile("x"))), "terrain_pf7.las", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := r.ReadAll(ctx, las.All)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := *r.Header()
+	lazPath := filepath.Join(dir, "chunked.laz")
+	writeLAZ(t, lazPath, &h, r.VLRs(), p, 3000)
+	var read atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(&countingWriter{ResponseWriter: w, n: &read}, r, r.URL.Query().Get("file"))
+	}))
+	defer srv.Close()
+	for _, input := range []string{lazPath, corpusFile("terrain_pf7.las"), corpusFile("terrain_pf7.copc.laz")} {
+		info, err := os.Stat(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range []struct {
+			args  []string
+			times float64
+		}{{nil, 1}, {[]string{"-terrain"}, 1}, {[]string{"-classes", "2"}, 2}} {
+			read.Store(0)
+			out := filepath.Join(t.TempDir(), "out.zarr")
+			if err := runRasterize(ctx, append(append([]string{"-resolution", "5"}, c.args...), srv.URL+"/"+filepath.Base(input)+"?file="+url.QueryEscape(input), out)); err != nil {
+				t.Fatal(err)
+			}
+			if times := float64(read.Load()) / float64(info.Size()); math.Abs(times-c.times) > 0.1 {
+				t.Errorf("%s %v: read %.2f times its size, want %v", filepath.Base(input), c.args, times, c.times)
+			}
+		}
+	}
+}
+
+// A header can be wrong. The grid does not depend on it, nor does the memory it takes: the
+// largest frame here would take 3.9 GB, just under the limit.
+func TestRasterizeWrongHeader(t *testing.T) {
+	const n = 40_000
+	p := las.NewPoints(6, 0, las.All, n)
+	p.Scale, p.Offset = [3]float64{0.01, 0.01, 0.01}, [3]float64{600_000.1, 800_000.7, 0}
+	for i := range n {
+		p.X[i], p.Y[i], p.Z[i] = int32(i*7919%20_011), int32(i*104729%20_011), int32(i%3000)
+		p.Classification[i] = uint8(1 + i%5)
+	}
+	dir := t.TempDir()
+	in := filepath.Join(dir, "in.laz")
+	h := &las.Header{
+		VersionMajor: 1, VersionMinor: 4, Format: 6, RecordLength: uint16(las.MinRecordLength(6)),
+		Scale: p.Scale, Offset: p.Offset, GlobalEncoding: las.EncodingWKT,
+	}
+	writeLAZ(t, in, h, nil, p, 0)
+	stats, terrain := filepath.Join(dir, "stats.zarr"), filepath.Join(dir, "terrain.zarr")
+	rasterizeAtOnce(t, in, stats, grid.Spec{Resolution: 1.7}, false, nil)
+	rasterizeAtOnce(t, in, terrain, grid.Spec{Resolution: 1.7}, true, nil)
+	data, err := os.ReadFile(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// widen moves the bounds of X and Y out, or in.
+	widen := func(by float64) func(bool, float64) float64 {
+		return func(low bool, v float64) float64 {
+			if low {
+				return v - by
+			}
+			return v + by
+		}
+	}
+	for name, change := range map[string]func(low bool, v float64) float64{
+		"right":                  widen(0),
+		"off by the last bit":    func(_ bool, v float64) float64 { return math.Nextafter(v, 0) },
+		"low and high exchanged": widen(-200.1),
+		"too small":              widen(-50),
+		"too large":              widen(500),
+		"far too large":          widen(9300),
+		"over the limit":         widen(1e5),
+		"elsewhere":              func(_ bool, v float64) float64 { return v + 30 },
+		"zero":                   func(bool, float64) float64 { return 0 },
+		"infinite":               widen(math.Inf(1)),
+		"not a number":           widen(math.NaN()),
+	} {
+		// The bounds of X and Y, the higher first, are at byte 179 of a header.
+		file := bytes.Clone(data)
+		for i, low := range []bool{false, true, false, true} {
+			at := file[179+8*i:]
+			binary.LittleEndian.PutUint64(at, math.Float64bits(change(low, math.Float64frombits(binary.LittleEndian.Uint64(at)))))
+		}
+		wrong := filepath.Join(dir, name+".laz")
+		if err := os.WriteFile(wrong, file, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for want, args := range map[string][]string{stats: nil, terrain: {"-terrain"}} {
+			if want == terrain && name != "far too large" {
+				continue
+			}
+			got := filepath.Join(t.TempDir(), "got.zarr")
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			if err := runRasterize(context.Background(), append(append([]string{"-resolution", "1.7"}, args...), wrong, got)); err != nil {
+				t.Errorf("%s: %v", name, err)
+				continue
+			}
+			runtime.ReadMemStats(&after)
+			if used := after.TotalAlloc - before.TotalAlloc; used > 50<<20 {
+				t.Errorf("%s: %d MB allocated for a grid of 0.4 MB", name, used>>20)
+			}
+			sameTree(t, got, want)
+			sameTree(t, want, got)
+		}
 	}
 }
 
