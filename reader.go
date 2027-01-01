@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"iter"
 	"math"
+	"sync"
 
 	zarr "github.com/solomonsealed/zarr-go"
 
@@ -389,6 +390,22 @@ func (r *Reader) checkMemory(fields las.Field, n, records, decoders uint64) erro
 	return nil
 }
 
+// decoders returns how many goroutines may decode n points into their columns at once, each
+// with the records of a chunk of up to largest points: as many as Options.Concurrency, if
+// there are as many chunks and the limit on decoded memory allows it.
+func (r *Reader) decoders(fields las.Field, n, largest uint64, chunks int) (int, error) {
+	workers := uint64(min(r.opts.Concurrency, chunks))
+	check := func() error {
+		return r.checkMemory(fields, n, min(n, workers*largest), workers)
+	}
+	err := check()
+	for err != nil && workers > 1 && r.models() > 0 {
+		workers-- // records with hundreds of extra bytes: fewer decoders can still fit
+		err = check()
+	}
+	return int(workers), err
+}
+
 // newPoints returns n points shaped like the file's.
 func (r *Reader) newPoints(fields las.Field, n int) *las.Points {
 	h := r.header
@@ -398,13 +415,23 @@ func (r *Reader) newPoints(fields las.Field, n int) *las.Points {
 	return p
 }
 
+// batch returns how many points of an uncompressed file to read at a time.
+func (r *Reader) batch() (uint64, error) {
+	size := int64(r.header.RecordLength)
+	batch := min(uint64(batchPoints), uint64(r.opts.MaxChunkBytes/size))
+	if batch == 0 {
+		return 0, fmt.Errorf("copc: %s: records of %d bytes, more than the limit of %d bytes in a read", r.src.key, size, r.opts.MaxChunkBytes)
+	}
+	return batch, nil
+}
+
 func (r *Reader) eachUncompressed(ctx context.Context, fields las.Field, yield func(*las.Points, error) bool) error {
 	h := r.header
 	size := int64(h.RecordLength)
 	offset := int64(h.OffsetToPoints)
-	batch := min(uint64(batchPoints), uint64(r.opts.MaxChunkBytes/size))
-	if batch == 0 {
-		return fmt.Errorf("copc: %s: records of %d bytes, more than the limit of %d bytes in a read", r.src.key, size, r.opts.MaxChunkBytes)
+	batch, err := r.batch()
+	if err != nil {
+		return err
 	}
 	if err := r.checkDecoded(fields, min(batch, h.PointCount)); err != nil {
 		return err
@@ -503,11 +530,8 @@ func (r *Reader) eachChunk(ctx context.Context, fields las.Field, yield func(*la
 		end := start
 		for end < len(r.table) && end-start < window {
 			c := r.table[end]
-			if c.Size > r.opts.MaxChunkBytes {
-				return fmt.Errorf("copc: %s: chunk of %d bytes, more than the limit of %d", r.src.key, c.Size, r.opts.MaxChunkBytes)
-			}
-			if c.Points > r.opts.MaxChunkPoints {
-				return fmt.Errorf("copc: %s: chunk of %d points, more than the limit of %d", r.src.key, c.Points, r.opts.MaxChunkPoints)
+			if err := r.checkChunk(c); err != nil {
+				return err
 			}
 			decoders := uint64(min(end-start+1, r.opts.Concurrency))
 			if err := r.checkMemory(fields, total+c.Points, total+c.Points, decoders); err != nil {
@@ -529,17 +553,9 @@ func (r *Reader) eachChunk(ctx context.Context, fields las.Field, yield func(*la
 			}
 		}
 		err := readSpans(ctx, r.src, spans, &r.opts, func() (*laz.Decoder, error) {
-			return laz.NewDecoder(r.lazVLR, fields)
+			return r.newDecoder(fields)
 		}, func(d *laz.Decoder, s span, bytes []byte) error {
-			c := chunks[s.index]
-			used, err := d.Decode(out[s.index], 0, bytes, int(c.Points))
-			if err != nil {
-				return fmt.Errorf("copc: %s: chunk at byte %d: %w", r.src.key, c.Offset, err)
-			}
-			if int64(used) != c.Size {
-				return fmt.Errorf("copc: %s: chunk at byte %d takes %d bytes, and the table says %d: it is corrupt", r.src.key, c.Offset, used, c.Size)
-			}
-			return nil
+			return r.decodeChunk(d, out[s.index], 0, chunks[s.index], bytes)
 		})
 		if err != nil {
 			return err
@@ -550,6 +566,40 @@ func (r *Reader) eachChunk(ctx context.Context, fields las.Field, yield func(*la
 			}
 		}
 		start = end
+	}
+	return nil
+}
+
+// checkChunk refuses a chunk over the limits.
+func (r *Reader) checkChunk(c laz.Chunk) error {
+	if c.Size > r.opts.MaxChunkBytes {
+		return fmt.Errorf("copc: %s: chunk of %d bytes, more than the limit of %d", r.src.key, c.Size, r.opts.MaxChunkBytes)
+	}
+	if c.Points > r.opts.MaxChunkPoints {
+		return fmt.Errorf("copc: %s: chunk of %d points, more than the limit of %d", r.src.key, c.Points, r.opts.MaxChunkPoints)
+	}
+	return nil
+}
+
+// newDecoder returns a decoder for the file's chunks, or nil if they are not compressed.
+func (r *Reader) newDecoder(fields las.Field) (*laz.Decoder, error) {
+	if r.lazVLR == nil {
+		return nil, nil
+	}
+	return laz.NewDecoder(r.lazVLR, fields)
+}
+
+// decodeChunk decodes a chunk into the columns of p from point at on.
+func (r *Reader) decodeChunk(d *laz.Decoder, p *las.Points, at int, c laz.Chunk, bytes []byte) error {
+	if d == nil {
+		return p.Unpack(at, bytes, int(c.Points), int(r.header.RecordLength))
+	}
+	used, err := d.Decode(p, at, bytes, int(c.Points))
+	if err != nil {
+		return fmt.Errorf("copc: %s: chunk at byte %d: %w", r.src.key, c.Offset, err)
+	}
+	if int64(used) != c.Size {
+		return fmt.Errorf("copc: %s: chunk at byte %d takes %d bytes, and the table says %d: it is corrupt", r.src.key, c.Offset, used, c.Size)
 	}
 	return nil
 }
@@ -566,10 +616,23 @@ func (r *Reader) ReadAll(ctx context.Context, fields las.Field) (*las.Points, er
 	if err := r.checkDecoded(fields, n); err != nil {
 		return nil, err
 	}
+	if chunks, err := r.places(ctx); err != nil {
+		return nil, err
+	} else if len(chunks) > 0 {
+		return r.readChunks(ctx, fields, chunks)
+	}
 	all := r.newPoints(fields, 0)
+	room := 0
 	for p, err := range r.Chunks(ctx, fields) {
 		if err != nil {
 			return nil, err
+		}
+		if have := all.Len(); have+p.Len() > room {
+			// The header can promise more points than the file has, so the room for them
+			// grows with those that have come.
+			room = int(min(uint64(4*(have+p.Len())), n))
+			all.Resize(room)
+			all.Resize(have)
 		}
 		if err := all.AppendPoints(p); err != nil {
 			return nil, err
@@ -579,4 +642,74 @@ func (r *Reader) ReadAll(ctx context.Context, fields las.Field) (*las.Points, er
 		return nil, fmt.Errorf("copc: %s: read %d of %d points", r.src.key, all.Len(), n)
 	}
 	return all, nil
+}
+
+// places returns the chunks of a compressed file, or the batches of an uncompressed one. It
+// returns none if only reading the points in turn shows where they are, or that they end
+// too soon.
+func (r *Reader) places(ctx context.Context) ([]laz.Chunk, error) {
+	h := r.header
+	if h.PointCount == 0 {
+		return nil, nil
+	}
+	if r.lazVLR != nil {
+		chunks, err := r.ChunkTable(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range chunks {
+			if err := r.checkChunk(c); err != nil {
+				return nil, err
+			}
+		}
+		return chunks, nil
+	}
+	batch, err := r.batch()
+	if err != nil {
+		return nil, err
+	}
+	start, size := int64(h.OffsetToPoints), int64(h.RecordLength)
+	if bytes := int64(h.PointCount) * size; bytes > r.opts.MaxRequestBytes {
+		// With several requests, the first one says little about the last.
+		if has, _, err := r.src.has(ctx, start+bytes-1); err != nil || !has {
+			return nil, nil
+		}
+	}
+	var batches []laz.Chunk
+	for first := uint64(0); first < h.PointCount; first += batch {
+		n := min(h.PointCount-first, batch)
+		batches = append(batches, laz.Chunk{Offset: start + int64(first)*size, Size: int64(n) * size, FirstPoint: first, Points: n})
+	}
+	return batches, nil
+}
+
+// readChunks decodes chunks that hold all of the file's points, each to its place in one
+// Points.
+func (r *Reader) readChunks(ctx context.Context, fields las.Field, chunks []laz.Chunk) (*las.Points, error) {
+	n := r.header.PointCount
+	spans := make([]span, 0, len(chunks))
+	var largest uint64
+	for i, c := range chunks {
+		if c.Points > 0 {
+			spans = append(spans, span{offset: c.Offset, size: c.Size, index: i})
+			largest = max(largest, c.Points)
+		}
+	}
+	o := r.opts
+	var err error
+	if o.Concurrency, err = r.decoders(fields, n, largest, len(spans)); err != nil {
+		return nil, err
+	}
+	// Allocated once the file has shown that it holds some points.
+	all := sync.OnceValue(func() *las.Points { return r.newPoints(fields, int(n)) })
+	err = readSpans(ctx, r.src, spans, &o, func() (*laz.Decoder, error) {
+		return r.newDecoder(fields)
+	}, func(d *laz.Decoder, s span, bytes []byte) error {
+		c := chunks[s.index]
+		return r.decodeChunk(d, all(), int(c.FirstPoint), c, bytes)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return all(), nil
 }

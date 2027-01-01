@@ -57,7 +57,7 @@ func (f *File) Nodes(ctx context.Context, q Query) ([]Entry, error) {
 	if !keep(RootKey) {
 		return nil, nil
 	}
-	err = f.visit(ctx, root, entry, keep, func(e Entry) error {
+	err = f.walk(ctx, root, entry, keep, func(e Entry) error {
 		if e.PointCount > 0 {
 			nodes = append(nodes, e)
 		}
@@ -71,7 +71,7 @@ func (f *File) Nodes(ctx context.Context, q Query) ([]Entry, error) {
 
 // Query returns the points a query selects, in columns. Node chunks are fetched
 // with nearby ranges merged and decoded in parallel, and points are then filtered
-// exactly against the bounds.
+// exactly against the bounds. The columns hold at most twice the memory of their points.
 func (f *File) Query(ctx context.Context, q Query) (*las.Points, error) {
 	nodes, err := f.Nodes(ctx, q)
 	if err != nil {
@@ -82,8 +82,7 @@ func (f *File) Query(ctx context.Context, q Query) (*las.Points, error) {
 	if err != nil {
 		return nil, err
 	}
-	q.filter(p, fields)
-	return p, nil
+	return q.filter(p, fields)
 }
 
 // QueryChunks returns the points a query selects a few nodes at a time, in the order
@@ -128,7 +127,10 @@ func (f *File) QueryChunks(ctx context.Context, q Query) iter.Seq2[*las.Points, 
 				yield(nil, err)
 				return
 			}
-			q.filter(p, fields)
+			if p, err = q.filter(p, fields); err != nil {
+				yield(nil, err)
+				return
+			}
 			if !yield(p, nil) {
 				return
 			}
@@ -150,11 +152,13 @@ func (q *Query) fields() (fields, decode las.Field) {
 	return fields, decode
 }
 
-// filter keeps the points inside the query's bounds, and then drops XYZ if only the
-// bounds needed them.
-func (q *Query) filter(p *las.Points, fields las.Field) {
+// filter returns the points inside the query's bounds, without XYZ if only the bounds
+// needed them. A node holds tens of thousands of points, so a small box selects few of those
+// that were decoded for it. They then move to columns of their own size: a caller that keeps
+// an answer does not keep the memory of all the others.
+func (q *Query) filter(p *las.Points, fields las.Field) (*las.Points, error) {
 	if !q.hasBounds() {
-		return
+		return p, nil
 	}
 	mask := make([]bool, p.Len())
 	b := q.Bounds
@@ -166,6 +170,16 @@ func (q *Query) filter(p *las.Points, fields las.Field) {
 		p.X, p.Y, p.Z = nil, nil, nil
 		p.Fields &^= las.XYZ
 	}
+	if p.Len() >= len(mask)/2 {
+		return p, nil // a copy would take more memory than it frees
+	}
+	few := las.NewPoints(p.Format, p.ExtraSize, p.Fields, max(p.Len(), 1))
+	few.ExtraDims = p.ExtraDims
+	few.Resize(0) // so that a column without points is empty, and not nil
+	if err := few.AppendPoints(p); err != nil {
+		return nil, err
+	}
+	return few, nil
 }
 
 // ReadNode returns the points of one node, as Nodes or Walk found it.
@@ -203,16 +217,7 @@ func (f *File) readNodes(ctx context.Context, nodes []Entry, fields las.Field, o
 	if total > f.opts.MaxPoints {
 		return nil, fmt.Errorf("copc: %s: the query reaches %d points, more than the limit of %d", f.src.key, total, f.opts.MaxPoints)
 	}
-	// Each goroutine decodes a node's records at a time, into its part of the columns.
-	workers := uint64(min(f.opts.Concurrency, len(nodes)))
-	check := func() error {
-		return f.reader.checkMemory(fields, total, min(total, workers*largest), workers)
-	}
-	err := check()
-	for err != nil && workers > 1 && f.reader.models() > 0 {
-		workers-- // records with hundreds of extra bytes: fewer decoders can still fit
-		err = check()
-	}
+	workers, err := f.reader.decoders(fields, total, largest, len(nodes))
 	if err != nil {
 		return nil, err
 	}
@@ -224,7 +229,7 @@ func (f *File) readNodes(ctx context.Context, nodes []Entry, fields las.Field, o
 		return nil, fmt.Errorf("copc: %s: nodes hold points, and the header says there are none", f.src.key)
 	}
 	o := *opts
-	o.Concurrency = int(workers)
+	o.Concurrency = workers
 	err = readSpans(ctx, f.src, spans, &o, func() (*laz.Decoder, error) {
 		return laz.NewDecoder(f.reader.lazVLR, fields)
 	}, func(d *laz.Decoder, s span, chunk []byte) error {
