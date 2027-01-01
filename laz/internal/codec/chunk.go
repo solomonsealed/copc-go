@@ -20,7 +20,9 @@ type ChunkReader struct {
 	layers *layeredReader // of the layered compressor, or nil
 	taken  int            // the bytes its chunk takes
 
-	// The other compressors have one stream for all items.
+	// The other compressors have one stream for all items. points reads the items of
+	// the point formats. If it is nil, the readers of single items below read them.
+	points     *pointwiseReader
 	dec        *ArithmeticDecoder
 	stream     *ByteStreamInArray
 	raw        []LASreadItem
@@ -49,6 +51,10 @@ func NewChunkReader(lz *LASzip, selective uint32) (*ChunkReader, error) {
 			return nil, err
 		}
 		return &ChunkReader{recordSize: layers.size, layers: layers}, nil
+	}
+	if Pointwise(lz) {
+		points := newPointwiseReader(lz)
+		return &ChunkReader{recordSize: points.size, points: points}, nil
 	}
 	r := &ChunkReader{dec: NewArithmeticDecoder(), stream: NewByteStreamInArray(nil)}
 	for i := range lz.Items {
@@ -150,6 +156,9 @@ func (r *ChunkReader) begin(dst, data []byte) error {
 		r.taken, err = r.layers.begin(dst, data)
 		return err
 	}
+	if r.points != nil {
+		return r.points.begin(dst, data)
+	}
 	r.stream.Init(data)
 	var ctx uint32
 	for i := range r.raw {
@@ -204,6 +213,12 @@ func (r *ChunkReader) Continue(dst []byte, n int) error {
 		}
 		return nil
 	}
+	if r.points != nil {
+		if err := r.points.next(dst, n); err != nil {
+			return corrupt(err)
+		}
+		return nil
+	}
 	var ctx uint32
 	size := r.recordSize
 	for i := range n {
@@ -231,6 +246,9 @@ func (r *ChunkReader) Start(dst, data []byte) error {
 func (r *ChunkReader) Consumed() int {
 	if r.layers != nil {
 		return r.taken
+	}
+	if r.points != nil {
+		return r.points.d.pos
 	}
 	pos, _ := r.stream.Tell()
 	return int(pos)

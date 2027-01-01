@@ -499,6 +499,54 @@ func TestShortLayer(t *testing.T) {
 	}
 }
 
+// Items in an order that no point format has are still read, by other readers, and hold
+// the same values.
+func TestItemsInOtherOrder(t *testing.T) {
+	const n, extra = 900, 3
+	v, err := laz.NewVLR(5, extra, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := *v
+	other.Items = []laz.Item{v.Items[0], v.Items[4], v.Items[2], v.Items[1], v.Items[3]}
+	at := map[uint16][2]int{}
+	pos := 0
+	for _, it := range v.Items {
+		at[it.Type] = [2]int{pos, pos + int(it.Size)}
+		pos += int(it.Size)
+	}
+	in := records(5, extra, n, 68)
+	var moved []byte
+	for i := range n {
+		for _, it := range other.Items {
+			moved = append(moved, in[i*pos:][at[it.Type][0]:at[it.Type][1]]...)
+		}
+	}
+	for _, c := range []struct {
+		v  *laz.VLR
+		in []byte
+	}{{v, in}, {&other, moved}} {
+		enc, err := laz.NewEncoder(c.v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunk, err := enc.EncodeRecords(nil, c.in, n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dec, err := laz.NewDecoder(c.v, las.All)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := make([]byte, len(c.in))
+		for range 2 {
+			if used, err := dec.DecodeRecords(out, chunk, n); err != nil || used != len(chunk) || !bytes.Equal(out, c.in) {
+				t.Errorf("%v: %d of %d bytes, %v, or other records", c.v.Items, used, len(chunk), err)
+			}
+		}
+	}
+}
+
 // ModelBytes is what a decoder's models take once random records have reached all their
 // contexts, or up to a quarter more. These three formats have every type of item.
 func TestModelBytes(t *testing.T) {
@@ -511,7 +559,7 @@ func TestModelBytes(t *testing.T) {
 	}
 	const n = 5000
 	for _, format := range []uint8{5, 7, 10} {
-		for _, version := range []uint16{2, 3, 4} {
+		for _, version := range []uint16{1, 2, 3, 4} { // 1 for other readers of version 2
 			if las.IsExtended(format) != (version > 2) {
 				continue
 			}
@@ -522,8 +570,11 @@ func TestModelBytes(t *testing.T) {
 				}
 				for i := range v.Items {
 					if v.Items[i].Type != laz.ItemWavePacket13 {
-						v.Items[i].Version = version
+						v.Items[i].Version = max(version, 2)
 					}
+				}
+				if version == 1 { // an order of no point format, which is read item by item
+					v.Items[1], v.Items[2] = v.Items[2], v.Items[1]
 				}
 				enc, err := laz.NewEncoder(v)
 				if err != nil {
