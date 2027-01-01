@@ -401,6 +401,7 @@ func TestWaitForAnotherRead(t *testing.T) {
 // table is, and a URL says how large the file is.
 func TestReadsStopAtTheirLimit(t *testing.T) {
 	ctx := context.Background()
+	const prefix = 16 << 10 // what opening a file reads first
 	data, _ := lazFile(t, 7, 100, []int{5000}, []las.VLR{{UserID: "e", RecordID: 1, Data: make([]byte, 100000)}})
 	st := &countStore{Store: storeWith(t, data)}
 	r, err := copc.OpenLAZ(ctx, st, "f", &copc.Options{MaxChunkBytes: 1024})
@@ -410,7 +411,7 @@ func TestReadsStopAtTheirLimit(t *testing.T) {
 	if _, err := r.EVLRs(ctx); err == nil {
 		t.Error("100 KB of EVLRs passed a limit of 1 KB")
 	}
-	if n := st.bytes.Load(); n > 589+1025 {
+	if n := st.bytes.Load(); n > prefix+1025 {
 		t.Errorf("%d bytes read to find that out", n)
 	}
 	// Under the limit, the last byte of the file still comes.
@@ -424,17 +425,17 @@ func TestReadsStopAtTheirLimit(t *testing.T) {
 
 	// A read cut off part way says the file exists, as a store does when a range runs
 	// past the end of a file. That is no reason to read the whole file.
-	rs := &rangeStore{Store: storeWith(t, data), interrupt: func(r zarr.ByteRange) bool { return r.Length == 589 }}
+	rs := &rangeStore{Store: storeWith(t, data), interrupt: func(r zarr.ByteRange) bool { return r.Length == prefix }}
 	if _, err := copc.OpenLAZ(ctx, rs, "f", &copc.Options{MaxChunkBytes: 1024}); !errors.Is(err, errInterrupted) {
 		t.Errorf("an interrupted first read: %v", err)
 	}
-	rs.check(t, 589)
+	rs.check(t, prefix)
 	rs = &rangeStore{Store: storeWith(t, data)}
 	r, err = copc.OpenLAZ(ctx, rs, "f", &copc.Options{MaxChunkBytes: 1024})
 	if err != nil {
 		t.Fatal(err)
 	}
-	rs.interrupt = func(r zarr.ByteRange) bool { return r.Length == 1025 }
+	rs.ranges, rs.interrupt = nil, func(r zarr.ByteRange) bool { return r.Length == 1025 }
 	if _, err := r.EVLRs(ctx); !errors.Is(err, errInterrupted) {
 		t.Errorf("interrupted EVLRs: %v", err)
 	}
@@ -454,10 +455,10 @@ func TestReadsStopAtTheirLimit(t *testing.T) {
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if len(out.Data) >= 589 {
+	if len(out.Data) >= prefix {
 		t.Fatalf("a file of %d bytes isn't short", len(out.Data))
 	}
-	for _, interrupt := range []func(zarr.ByteRange) bool{nil, func(r zarr.ByteRange) bool { return r.Length == 589 }} {
+	for _, interrupt := range []func(zarr.ByteRange) bool{nil, func(r zarr.ByteRange) bool { return r.Length == prefix }} {
 		rs = &rangeStore{Store: storeWith(t, out.Data), interrupt: interrupt}
 		r, err := copc.OpenLAZ(ctx, rs, "f", nil)
 		if err != nil {
@@ -466,7 +467,7 @@ func TestReadsStopAtTheirLimit(t *testing.T) {
 		if p, err := r.ReadAll(ctx, las.All); err != nil || p.Len() != 5 {
 			t.Errorf("a file of %d bytes: %v, %v", len(out.Data), p, err)
 		}
-		rs.check(t, 589)
+		rs.check(t, prefix)
 	}
 }
 

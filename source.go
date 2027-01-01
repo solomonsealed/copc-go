@@ -17,6 +17,8 @@ import (
 type source struct {
 	store zarr.Store
 	key   string
+	// head is the start of the value, as far as it is in memory.
+	head []byte
 }
 
 // Get returns exactly n bytes at offset.
@@ -26,6 +28,9 @@ func (s source) get(ctx context.Context, offset, n int64) ([]byte, error) {
 	}
 	if n == 0 {
 		return nil, nil
+	}
+	if end := satAdd(offset, n); end <= int64(len(s.head)) {
+		return s.head[offset:end:end], nil
 	}
 	data, ok, err := s.store.Get(ctx, s.key, zarr.ByteRange{Offset: offset, Length: n})
 	if err != nil {
