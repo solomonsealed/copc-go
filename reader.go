@@ -317,7 +317,10 @@ func (r *Reader) readTable(ctx context.Context) error {
 
 // Chunks returns the file's points a chunk at a time, in order. Each chunk's
 // Points is new, with the columns of fields; files without chunks of their own
-// come in batches. Chunks are decoded ahead in parallel. Fields of 0 selects all.
+// come in batches. While the caller works on one, the next are read and decoded in
+// parallel: up to four for each goroutine of Options.Concurrency, or up to twelve
+// batches of an uncompressed file. The loop does not end before the reads that are under
+// way. Fields of 0 selects all.
 func (r *Reader) Chunks(ctx context.Context, fields las.Field) iter.Seq2[*las.Points, error] {
 	return func(yield func(*las.Points, error) bool) {
 		if fields == 0 {
@@ -329,7 +332,7 @@ func (r *Reader) Chunks(ctx context.Context, fields las.Field) iter.Seq2[*las.Po
 		var err error
 		switch {
 		case r.lazVLR == nil:
-			err = r.eachUncompressed(ctx, fields, yield)
+			err = r.eachChunk(ctx, fields, yield)
 		case r.lazVLR.Compressor == laz.CompressorPointwise:
 			err = r.eachStream(ctx, fields, yield)
 		default:
@@ -425,34 +428,16 @@ func (r *Reader) batch() (uint64, error) {
 	return batch, nil
 }
 
-func (r *Reader) eachUncompressed(ctx context.Context, fields las.Field, yield func(*las.Points, error) bool) error {
+// batchAt returns where batch i of an uncompressed file is, as a chunk, or false after the
+// last.
+func (r *Reader) batchAt(i int, batch uint64) (laz.Chunk, bool) {
 	h := r.header
-	size := int64(h.RecordLength)
-	offset := int64(h.OffsetToPoints)
-	batch, err := r.batch()
-	if err != nil {
-		return err
+	first := uint64(i) * batch
+	if first >= h.PointCount {
+		return laz.Chunk{}, false
 	}
-	if err := r.checkDecoded(fields, min(batch, h.PointCount)); err != nil {
-		return err
-	}
-	for done := uint64(0); done < h.PointCount; {
-		n := min(h.PointCount-done, batch)
-		data, err := r.src.get(ctx, offset, int64(n)*size)
-		if err != nil {
-			return err
-		}
-		p := r.newPoints(fields, int(n))
-		if err := p.Unpack(0, data, int(n), int(size)); err != nil {
-			return err
-		}
-		if !yield(p, nil) {
-			return errStop
-		}
-		offset += int64(n) * size
-		done += n
-	}
-	return nil
+	n, size := min(h.PointCount-first, batch), int64(h.RecordLength)
+	return laz.Chunk{Offset: int64(h.OffsetToPoints) + int64(first)*size, Size: int64(n) * size, FirstPoint: first, Points: n}, true
 }
 
 func (r *Reader) eachStream(ctx context.Context, fields las.Field, yield func(*las.Points, error) bool) error {
@@ -517,55 +502,6 @@ func (r *Reader) eachSequential(ctx context.Context, fields las.Field, yield fun
 			return errStop
 		}
 		left -= uint64(n)
-	}
-	return nil
-}
-
-// eachChunk reads chunks in order, a window of them in parallel, as many as the limit on
-// decoded memory allows at once.
-func (r *Reader) eachChunk(ctx context.Context, fields las.Field, yield func(*las.Points, error) bool) error {
-	window := max(r.opts.Concurrency*4, 1)
-	for start := 0; start < len(r.table); {
-		var total uint64
-		end := start
-		for end < len(r.table) && end-start < window {
-			c := r.table[end]
-			if err := r.checkChunk(c); err != nil {
-				return err
-			}
-			decoders := uint64(min(end-start+1, r.opts.Concurrency))
-			if err := r.checkMemory(fields, total+c.Points, total+c.Points, decoders); err != nil {
-				if end == start {
-					return err
-				}
-				break
-			}
-			total += c.Points
-			end++
-		}
-		chunks := r.table[start:end]
-		out := make([]*las.Points, len(chunks))
-		spans := make([]span, 0, len(chunks))
-		for i, c := range chunks {
-			out[i] = r.newPoints(fields, int(c.Points))
-			if c.Points > 0 {
-				spans = append(spans, span{offset: c.Offset, size: c.Size, index: i})
-			}
-		}
-		err := readSpans(ctx, r.src, spans, &r.opts, func() (*laz.Decoder, error) {
-			return r.newDecoder(fields)
-		}, func(d *laz.Decoder, s span, bytes []byte) error {
-			return r.decodeChunk(d, out[s.index], 0, chunks[s.index], bytes)
-		})
-		if err != nil {
-			return err
-		}
-		for _, p := range out {
-			if !yield(p, nil) {
-				return errStop
-			}
-		}
-		start = end
 	}
 	return nil
 }
@@ -668,19 +604,20 @@ func (r *Reader) places(ctx context.Context) ([]laz.Chunk, error) {
 	if err != nil {
 		return nil, err
 	}
-	start, size := int64(h.OffsetToPoints), int64(h.RecordLength)
-	if bytes := int64(h.PointCount) * size; bytes > r.opts.MaxRequestBytes {
+	if bytes := int64(h.PointCount) * int64(h.RecordLength); bytes > r.opts.MaxRequestBytes {
 		// With several requests, the first one says little about the last.
-		if has, _, err := r.src.has(ctx, start+bytes-1); err != nil || !has {
+		if has, _, err := r.src.has(ctx, int64(h.OffsetToPoints)+bytes-1); err != nil || !has {
 			return nil, nil
 		}
 	}
 	var batches []laz.Chunk
-	for first := uint64(0); first < h.PointCount; first += batch {
-		n := min(h.PointCount-first, batch)
-		batches = append(batches, laz.Chunk{Offset: start + int64(first)*size, Size: int64(n) * size, FirstPoint: first, Points: n})
+	for i := 0; ; i++ {
+		c, ok := r.batchAt(i, batch)
+		if !ok {
+			return batches, nil
+		}
+		batches = append(batches, c)
 	}
-	return batches, nil
 }
 
 // readChunks decodes chunks that hold all of the file's points, each to its place in one
