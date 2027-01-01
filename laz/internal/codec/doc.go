@@ -4,8 +4,9 @@
 // Apache License 2.0; see LICENSE here and NOTICE at the root of the repository.
 //
 // The fork adds what copc-go needs and golaz keeps internal: chunks decoded and
-// encoded from and to bytes (chunk.go), and readers of formats 6 to 10 that decode
-// one layer at a time (layeredreader.go). golaz's file-level orchestrators and its
+// encoded from and to bytes (chunk.go), and readers of its own for the point
+// formats, which decode those with layers one layer at a time (layeredreader.go,
+// pointwisereader.go). golaz's file-level orchestrators and its
 // file streams are gone, replaced by package laz. DECISIONS.md records why, and
 // the evidence that the codec matches LASzip byte for byte.
 package codec
