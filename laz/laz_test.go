@@ -6,9 +6,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -348,6 +350,155 @@ type chunkSeed struct {
 	chunk                  []byte
 }
 
+// Formats 6 to 10 are decoded layer by layer, 512 points at a time. Chunks that end
+// around a block, and change their scanner channel within one, come back as they were.
+// Fields that were not asked for hold the value of the first point, also all of the
+// extra bytes, whatever the version of the items.
+func TestLayeredBlocks(t *testing.T) {
+	fields := map[las.Field][2]int{ // where they are in a record
+		las.XYZ: {0, 12}, las.Intensity: {12, 14}, las.Classification: {16, 17}, las.UserData: {17, 18},
+		las.ScanAngle: {18, 20}, las.PointSourceID: {20, 22}, las.GPSTime: {22, 30},
+	}
+	const extra = 20
+	for format := uint8(6); format <= 10; format++ {
+		for _, n := range []int{2, 512, 513, 514, 1025, 1500} {
+			for _, version := range []uint16{3, 4} {
+				v, err := laz.NewVLR(format, extra, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i := range v.Items {
+					v.Items[i].Version = version
+				}
+				in := records(format, extra, n, uint32(n)+uint32(format))
+				enc, err := laz.NewEncoder(v)
+				if err != nil {
+					t.Fatal(err)
+				}
+				chunk, err := enc.EncodeRecords(nil, in, n)
+				if err != nil {
+					t.Fatal(err)
+				}
+				size := v.RecordLength()
+				decode := func(fields las.Field) []byte {
+					t.Helper()
+					dec, err := laz.NewDecoder(v, fields)
+					if err != nil {
+						t.Fatal(err)
+					}
+					out := make([]byte, n*size)
+					for range 2 { // the second time with models that were used
+						clear(out)
+						if used, err := dec.DecodeRecords(out, chunk, n); err != nil || used != len(chunk) {
+							t.Fatalf("format %d, version %d, %d points: %d of %d bytes, %v", format, version, n, used, len(chunk), err)
+						}
+					}
+					return out
+				}
+				if !bytes.Equal(decode(las.All), in) {
+					t.Errorf("format %d, version %d, %d points: records changed", format, version, n)
+				}
+				for field, at := range fields {
+					out := decode(field)
+					for i := range n {
+						got, want := out[i*size:(i+1)*size], in[i*size:(i+1)*size]
+						if !bytes.Equal(got[at[0]:at[1]], want[at[0]:at[1]]) {
+							t.Fatalf("format %d, version %d, %d points, field %x: point %d changed", format, version, n, field, i)
+						}
+						if !bytes.Equal(got[size-extra:], in[size-extra:size]) {
+							t.Fatalf("format %d, version %d, %d points, field %x: point %d has extra bytes %x", format, version, n, field, i, got[size-extra:])
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// A LASzip record can list more than one POINT14 item. Each has its own layers, and what
+// follows one takes its scanner channel.
+func TestSeveralPointItems(t *testing.T) {
+	const n = 700
+	var items []laz.Item
+	var first, sizes, layers, want []byte
+	encode := func(format uint8, seed uint32) ([]byte, int) {
+		v, err := laz.NewVLR(format, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range v.Items {
+			v.Items[i].Version = 4
+		}
+		in := records(format, 0, n, seed)
+		enc, err := laz.NewEncoder(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunk, err := enc.EncodeRecords(nil, in, n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		size, count := v.RecordLength(), map[uint8]int{6: 9, 7: 10, 8: 11}[format]
+		items = append(items, v.Items...)
+		first = append(first, chunk[:size]...)
+		sizes = append(sizes, chunk[size+4:size+4+4*count]...)
+		layers = append(layers, chunk[size+4+4*count:]...)
+		return in, size
+	}
+	a, sizeA := encode(7, 1)
+	b, sizeB := encode(6, 2)
+	c, sizeC := encode(8, 3)
+	for i := range n {
+		want = append(append(append(want, a[i*sizeA:][:sizeA]...), b[i*sizeB:][:sizeB]...), c[i*sizeC:][:sizeC]...)
+	}
+	v, err := laz.NewVLR(6, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.Items = items
+	dec, err := laz.NewDecoder(v, las.All)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunk := slices.Concat(first, []byte{0xBC, 2, 0, 0}, sizes, layers)
+	got := make([]byte, len(want))
+	if used, err := dec.DecodeRecords(got, chunk, n); err != nil || used != len(chunk) || !bytes.Equal(got, want) {
+		t.Errorf("%d of %d bytes, %v, or other records", used, len(chunk), err)
+	}
+}
+
+// A layer begins with four bytes, so one of fewer is cut short, also if no point of the
+// chunk uses it.
+func TestShortLayer(t *testing.T) {
+	v, err := laz.NewVLR(6, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc, err := laz.NewEncoder(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunk, err := enc.EncodeRecords(nil, make([]byte, 2*30), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const sizes, gpsTime = 30 + 4, 8 // the ninth layer, and the last: both points have the same time
+	if binary.LittleEndian.Uint32(chunk[sizes+4*gpsTime:]) != 0 {
+		t.Fatal("there is a layer of GPS times")
+	}
+	for n := range 4 {
+		short := append(bytes.Clone(chunk), make([]byte, n)...)
+		short[sizes+4*gpsTime] = byte(n)
+		dec, err := laz.NewDecoder(v, las.All)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := dec.DecodeRecords(make([]byte, 2*30), short, 2); (n == 0) != (err == nil) || n > 0 && !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Errorf("a layer of %d bytes: %v", n, err)
+		}
+	}
+}
+
 // ModelBytes is what a decoder's models take once random records have reached all their
 // contexts, or up to a quarter more. These three formats have every type of item.
 func TestModelBytes(t *testing.T) {
@@ -392,9 +543,6 @@ func TestModelBytes(t *testing.T) {
 					t.Fatal(err)
 				}
 				used := heap() - before
-				if las.IsExtended(format) {
-					used -= int64(len(chunk)) // a decoder keeps the layers of its last chunk
-				}
 				if most := v.ModelBytes(); used > most || used < most*4/5 {
 					t.Errorf("format %d, version %d, %d extra bytes: models take %d bytes, and ModelBytes is %d", format, version, extra, used, most)
 				}
