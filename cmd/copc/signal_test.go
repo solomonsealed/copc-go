@@ -126,8 +126,16 @@ func TestInterruptedTranslate(t *testing.T) {
 				cmd.Wait()
 				t.Fatal("the command did not get to the last points")
 			}
-			if n := len(filesIn(t, dir)) - len(before); n < 10 {
-				t.Errorf("only %d files and directories are there to remove", n)
+			// The command asks for the last points before it is done with the others.
+			for n := 0; n < len(before)+10; time.Sleep(time.Millisecond) {
+				if ctx.Err() != nil {
+					t.Fatalf("only %d files and directories are there to remove", n-len(before))
+				}
+				n = 0
+				filepath.WalkDir(dir, func(string, fs.DirEntry, error) error {
+					n++
+					return nil
+				})
 			}
 			for _, s := range c.send {
 				if err := cmd.Process.Signal(s); err != nil {
