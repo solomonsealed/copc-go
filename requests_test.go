@@ -154,7 +154,9 @@ func TestRequestsAfterAFailure(t *testing.T) {
 			synctest.Wait()
 			close(st.gate)
 			wg.Wait()
-			if got := st.offsets[before:]; len(got) != 4 {
+			// The fourth starts at the same time as the third, or not at all if that has
+			// failed already.
+			if got := st.offsets[before:]; len(got) < 3 || len(got) > 4 {
 				t.Errorf("%d requests, though the third failed: %v", len(got), got)
 			}
 		})
