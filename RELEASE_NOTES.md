@@ -1,4 +1,100 @@
-# v0.1.0 release notes (draft)
+# v0.2.0
+
+**v0.1.2 and earlier lost data in two cases, without an error.** Read the next
+section if you build COPC files or grids. This version also takes less time,
+memory and requests nearly everywhere. Code that uses v0.1 compiles as before,
+unless it sets `las.ExtraDim` or `copc.Options` without field names.
+
+It requires Go 1.26 or later,
+[zarr-go v0.5.0](https://github.com/solomonsealed/zarr-go/releases/tag/v0.5.0),
+[icechunk-go v0.5.0](https://github.com/solomonsealed/icechunk-go/releases/tag/v0.5.0)
+and
+[geozarr-go v0.3.0](https://github.com/solomonsealed/geozarr-go/releases/tag/v0.3.0).
+The changes to `gridcog` are released as `gridcog/v0.1.2`.
+
+## Data to build again
+
+- **COPC files with extra bytes in pairs or triples** (LAS data types 11 to
+  30). Builds kept the scale and offset of the first value only, so the second
+  and third read as 0. Build such files again from their sources
+  ([#77](https://github.com/solomonsealed/copc-go/pull/77)).
+- **Grids from files whose WKT is in an extended VLR.** `copc rasterize` wrote
+  them without a CRS. `copc translate` and `build.Run` refused such files, and
+  take them now ([#79](https://github.com/solomonsealed/copc-go/pull/79)).
+
+## Before you upgrade
+
+- **`MaxDecodedBytes` counts more.** The decompressor's models count too, past
+  8 MiB for each goroutine, because a small crafted file could make them take
+  gigabytes. With thousands of extra bytes per point, a read under a small
+  limit can be refused, or use fewer goroutines
+  ([#78](https://github.com/solomonsealed/copc-go/pull/78)).
+- **More requests at once.** Queries and chunk reads make at least 6 requests
+  at a time while they decode, also with a `Concurrency` of 1. Set the new
+  `Options.Requests` to spare a server
+  ([#87](https://github.com/solomonsealed/copc-go/pull/87)).
+- **`File.Validate`** returns the error of its context when that ends, not a
+  report with errors that the file doesn't have. With `deep` it checks nodes in
+  parallel, which takes more memory. A `Concurrency` of 1 checks one at a time,
+  as before ([#82](https://github.com/solomonsealed/copc-go/pull/82)).
+- **`grid.Grid`** takes memory as points reach its cells. Its slices cover the
+  whole frame only after `Finish`
+  ([#91](https://github.com/solomonsealed/copc-go/pull/91)).
+- **Points whose GPS time is NaN** come first in their node in a COPC file, and
+  no longer disturb the order of the others
+  ([#88](https://github.com/solomonsealed/copc-go/pull/88)).
+
+## Fixes
+
+- `build.Run` and `copc translate` accept files whose extra bytes differ only
+  in the recorded minimum and maximum, as laspy's do
+  ([#80](https://github.com/solomonsealed/copc-go/pull/80)).
+- `copc translate` removes its temporary files when it is interrupted. Earlier
+  versions left `.copc-build-*` folders and `*.tmp-*` files beside the output.
+  You can delete them if no translate is running
+  ([#81](https://github.com/solomonsealed/copc-go/pull/81)).
+- `grid.New` and `grid.NewTerrain` refuse a frame with more cells than an
+  `int64` holds. They panicked, or returned a grid without cells
+  ([#83](https://github.com/solomonsealed/copc-go/pull/83)).
+- `Reader.ChunkTable`, `EVLRs`, `Chunks` and `ReadAll` no longer wait past
+  their own deadline for another caller's read
+  ([#86](https://github.com/solomonsealed/copc-go/pull/86)).
+- `ReadAll` reads files that have a NaN as a scale or offset
+  ([#96](https://github.com/solomonsealed/copc-go/pull/96)).
+
+## Faster
+
+| | Before | Now |
+| --- | --- | --- |
+| The README's query over the internet, with one goroutine ([#87](https://github.com/solomonsealed/copc-go/pull/87)) | 5 to 6 s | 2 to 3 s |
+| Requests in a row to find the nodes of a large box in 364 million points ([#90](https://github.com/solomonsealed/copc-go/pull/90)) | up to 97 | two rounds of a few |
+| Hierarchy pages written for a file of that size ([#97](https://github.com/solomonsealed/copc-go/pull/97)) | 1,485 | 5 |
+| Memory of `ReadAll` for a LAZ file of 10.65 million points ([#96](https://github.com/solomonsealed/copc-go/pull/96)) | 818 MB | 450 MB |
+| `ReadAll` of a LAS file of 4 million points ([#96](https://github.com/solomonsealed/copc-go/pull/96)) | 0.59 s | 0.16 s |
+| Memory held by the answer of a small query, 4,870 points ([#89](https://github.com/solomonsealed/copc-go/pull/89)) | 5.7 MB | 0.05 MB |
+| Requests to open a LAZ file and find its chunks ([#99](https://github.com/solomonsealed/copc-go/pull/99)) | 5 or 6 | 2 or 3 |
+
+- Decoding LAZ takes about 30% less CPU time for formats 0 to 5, and 25 to 45%
+  less for formats 6 to 10
+  ([#102](https://github.com/solomonsealed/copc-go/pull/102),
+  [#100](https://github.com/solomonsealed/copc-go/pull/100)).
+- Building a COPC file takes about a third less CPU time
+  ([#88](https://github.com/solomonsealed/copc-go/pull/88)).
+- `copc rasterize` reads its input once if the header has the right bounds,
+  which saves about 40% of the CPU time for LAZ and half of the download. With
+  `-classes`, `-bounds` or `-query-resolution` it still reads twice
+  ([#91](https://github.com/solomonsealed/copc-go/pull/91)). Adding a point to
+  a grid takes about half the time, unless it bins
+  ([#85](https://github.com/solomonsealed/copc-go/pull/85)).
+- `Reader.Chunks` reads and decodes the next chunks while its caller works on
+  one ([#98](https://github.com/solomonsealed/copc-go/pull/98)).
+
+## New
+
+`las.ExtraDim.Rest` for the second and third values of a pair or triple,
+`Reader.WKT` and `File.WKT`, `Options.Requests` and `laz.VLR.ModelBytes`.
+
+# v0.1.0
 
 ## Highlights
 
